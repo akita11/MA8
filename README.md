@@ -130,9 +130,9 @@ pio device monitor
 
 | 定義 | 既定値 | 内容 |
 |---|---|---|
-| `SAMPLE_RATE_HZ` | 32000 | 8000〜48000 |
-| `SAMPLE_BITS` | 16 | 16 / 24（3バイトに詰める）/ 32 |
-| `DEFAULT_OUT_MODE` | StampS3: `OUT_MODE_USB_AUDIO` / Stamp-P4: `OUT_MODE_SD` | 起動時のモード |
+| `SAMPLE_RATE_HZ` | 32000（Stamp-P4: 48000） | 8000〜48000。Stamp-P4 の値は `p4/platformio.ini` の `build_flags`（`-DSAMPLE_RATE_HZ=48000`）で指定している |
+| `SAMPLE_BITS` | 16（Stamp-P4: 24） | 16 / 24（3バイトに詰める）/ 32。Stamp-P4 は `-DSAMPLE_BITS=24` |
+| `DEFAULT_OUT_MODE` | `OUT_MODE_USB_AUDIO` | 起動時のモード |
 | `MIC_GAIN_DB` | 30 | PGA ゲイン 0〜37.5dB |
 | `MIC_BIAS_MV` | 2870 | MICBIAS 電圧 |
 | `FILE_SPLIT_SEC` | 600 | WAV ファイルを分割する間隔（秒） |
@@ -173,7 +173,8 @@ pio device monitor
 | `x` | 停止 |
 | `i` | 情報を JSON で返す（停止中のみ） |
 | `l` | モード・状態と、各チャンネルのピークレベル（dBFS）を1行で返す。`drop`: リングバッファがあふれて捨てたフレーム数、`ur`: USB Audio で送るデータが足りなかったパケット数、`pk`: USB Audio で送ったパケット数（1 秒に約 1000 増えれば正常）、`pf`: 送信フレームを合わせ直した回数、`ab`: PC が録音を止めたときに取り消したパケット数 |
-| `R` | ES7210 A/B のレジスタ REG00〜4F を16進で表示し、MA8 が書き込んだ値と照合する（違う値には `*` を付け、最後に `all written registers ok` または `MISMATCH` を表示）。SERIAL で送信している間は無視する |
+| `R` | ES7210 A/B のレジスタ REG00〜4F を16進で表示し、MA8 が書き込んだ値と照合する（違う値には `*` を付け、最後に `all written registers ok` または `MISMATCH` を表示）。読めないレジスタは `--`。SERIAL で送信している間は無視する。**`R` / `S` / `C` は、ES7210 の初期化に失敗して再試行している間（LED 黄）も使える** |
+| `S` | ES7210 の I2C バスをスキャンし、応答したアドレスを表示する（ES7210 A = 0x40、B = 0x41 が出れば配線は正常）。SERIAL で送信している間は無視する |
 | `C` | 前回の起動がどう終わったか（リセット要因）を表示する。クラッシュで再起動した場合は、フラッシュに残ったコアダンプから、落ちたタスク名・PC・バックトレースも表示する（StampS3。起動ログにも出る）。割り込みウォッチドッグなどコアダンプが残らない場合は、G43（UART0、115200 baud）に出るパニック出力を見る。SERIAL で送信している間は無視する |
 | `g24` + 改行 | ゲインを 24dB に設定 |
 

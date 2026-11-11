@@ -426,7 +426,8 @@ static void printLevels(Print& out) {
 // commands from the PC (one character, newline optional):
 //   s: SERIAL start   r: SD record start   d: debug UART start   u: USB AUDIO mode   x: stop
 //   i: info (JSON)    l: levels             g<dB>\n: gain
-//   R: ES7210 register dump + check against the written values
+//   R: ES7210 register dump + check against the written values   S: I2C bus scan
+//   (R / S / C also work while the ES7210 init is being retried)
 //   C: why the last boot ended (reset reason + core dump summary of a crash)
 static void printCrashReport(Print& out);
 static void handleCommands(Stream& in) {
@@ -462,6 +463,9 @@ static void handleCommands(Stream& in) {
         } else if (ch == 'R' && !(g_mode == OUT_MODE_SERIAL && g_running)) {
             capture::dumpRegs();
             len = 0;
+        } else if (ch == 'S' && !(g_mode == OUT_MODE_SERIAL && g_running)) {
+            capture::scanI2C();
+            len = 0;
         } else if (ch == 'C' && !(g_mode == OUT_MODE_SERIAL && g_running)) {
             printCrashReport(in);
             len = 0;
@@ -482,6 +486,23 @@ static void handleSerialCommands() {
 #endif
     // host closed the port while streaming
     if (g_mode == OUT_MODE_SERIAL && g_running && !serial_stream::connected()) stopRun();
+}
+
+// While capture::begin() retries the ES7210 init (setup() has not returned): debug commands only
+static void handleInitCommands(Stream& in) {
+    while (in.available()) {
+        int ch = in.read();
+        if (ch == 'R') capture::dumpRegs();
+        else if (ch == 'S') capture::scanI2C();
+        else if (ch == 'C') printCrashReport(in);
+    }
+}
+
+static void initIdle() {
+    handleInitCommands(Serial);
+#if defined(MA8_BOARD_STAMPP4)
+    handleInitCommands(JtagSerial);
+#endif
 }
 
 // ============================================================================ UI
@@ -635,6 +656,7 @@ void setup() {
 
     logf("MA8: %d Hz, %d bit, %d ch, %d bytes/s", SAMPLE_RATE_HZ, SAMPLE_BITS, NUM_CH, BYTES_PER_SEC);
     printCrashReport(Serial);  // (can be longer than a logf line)
+    capture::setInitIdle(initIdle);
     bool cap_ok = capture::begin();
     if (!cap_ok) logf("capture init failed");
 #if USE_M5UNIFIED

@@ -22,6 +22,22 @@ namespace usb_audio {
 // IAD + AC(std, header, clock source, IT, OT) + AS alt0 + AS alt1(general, format, ep, cs ep)
 #define UAC_AC_CS_LEN (9 + 8 + 17 + 12)
 #define UAC_DESC_LEN  (8 + 9 + UAC_AC_CS_LEN + 9 + 9 + 16 + 6 + 7 + 8)
+// bmChannelConfig (spatial locations). The channels are plain microphones, but Windows WASAPI
+// exclusive mode (PortAudio) asks for the standard mask of the channel count and refuses the format
+// ("Invalid sample rate") if the device reports another one. The UAC2 bits are the Windows speaker
+// bits, so the mask must be exactly PortAudio's default: 8 = 7.1 surround (FL FR FC LFE BL BR SL SR
+// = 0x63F; 0xFF = 7.1 with FLC/FRC is a different layout), 4 = quad (FL FR BL BR = 0x33).
+// Order and data are unchanged.
+#if NUM_CH == 8
+#define UAC_CH_CONFIG 0x0000063Fu
+#elif NUM_CH == 4
+#define UAC_CH_CONFIG 0x00000033u
+#else
+#define UAC_CH_CONFIG 0x00000000u
+#endif
+#define UAC_CH_CONFIG_BYTES                                                                          \
+    (uint8_t)(UAC_CH_CONFIG & 0xFF), (uint8_t)((UAC_CH_CONFIG >> 8) & 0xFF),                         \
+        (uint8_t)((UAC_CH_CONFIG >> 16) & 0xFF), (uint8_t)(UAC_CH_CONFIG >> 24)
 #define UAC_IT_ID     1
 #define UAC_OT_ID     3
 #define UAC_CLK_ID    4
@@ -52,8 +68,8 @@ static uint16_t loadDescriptor(uint8_t* dst, uint8_t* itf) {
         9, 0x24, 0x01, 0x00, 0x02, 0x03, (uint8_t)(UAC_AC_CS_LEN & 0xFF), (uint8_t)(UAC_AC_CS_LEN >> 8), 0x00,
         // Clock source: internal fixed, frequency + validity read-only
         8, 0x24, 0x0A, UAC_CLK_ID, 0x01, 0x05, 0, 0,
-        // Input terminal: microphone, NUM_CH, no spatial location
-        17, 0x24, 0x02, UAC_IT_ID, 0x01, 0x02, 0, UAC_CLK_ID, NUM_CH, 0, 0, 0, 0, 0, 0x00, 0x00, 0,
+        // Input terminal: microphone, NUM_CH, bmChannelConfig = UAC_CH_CONFIG
+        17, 0x24, 0x02, UAC_IT_ID, 0x01, 0x02, 0, UAC_CLK_ID, NUM_CH, UAC_CH_CONFIG_BYTES, 0, 0x00, 0x00, 0,
         // Output terminal: USB streaming
         12, 0x24, 0x03, UAC_OT_ID, 0x01, 0x01, 0, UAC_IT_ID, UAC_CLK_ID, 0x00, 0x00, 0,
         // AS interface alt 0 (zero bandwidth)
@@ -61,7 +77,7 @@ static uint16_t loadDescriptor(uint8_t* dst, uint8_t* itf) {
         // AS interface alt 1 (streaming)
         9, TUSB_DESC_INTERFACE, s_itf_as, 1, 1, TUSB_CLASS_AUDIO, 0x02, 0x20, 0,
         // AS general: terminal link = OT, format type I, PCM, NUM_CH
-        16, 0x24, 0x01, UAC_OT_ID, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, NUM_CH, 0, 0, 0, 0, 0,
+        16, 0x24, 0x01, UAC_OT_ID, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, NUM_CH, UAC_CH_CONFIG_BYTES, 0,
         // Format type I: subslot size, bit resolution
         6, 0x24, 0x02, 0x01, OUT_BYTES, SAMPLE_BITS,
         // Standard iso endpoint, asynchronous, data

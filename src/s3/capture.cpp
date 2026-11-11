@@ -30,6 +30,7 @@ static volatile bool s_sink = false;
 static volatile uint32_t s_dropped = 0;
 static volatile uint64_t s_captured = 0;
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
+static void (*s_init_idle)() = nullptr;
 static uint32_t s_peak[NUM_CH];  // |sample| scaled to 32bit full scale
 
 static uint8_t* s_bufA = nullptr;
@@ -220,7 +221,9 @@ static void captureTask(void*) {
 
 // -------------------------------------------------------------------------------- API
 bool begin() {
-    s_bufA = (uint8_t*)heap_caps_malloc(I2S_BLOCK_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    s_esA.setAddr(ES7210_ADDR_A);
+    s_esB.setAddr(ES7210_ADDR_B);
+    s_bufA =(uint8_t*)heap_caps_malloc(I2S_BLOCK_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
 #ifndef SINGLE_ES7210
     s_bufB = (uint8_t*)heap_caps_malloc(I2S_BLOCK_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (!s_bufB) return false;
@@ -271,8 +274,11 @@ bool begin() {
 #else
         if (s_st.es_a) break;
 #endif
-        logf("I2C init failed, retry in %d ms", I2C_RETRY_MS);
-        delay(I2C_RETRY_MS);
+        logf("I2C init failed, retry in %d ms (commands: R = registers, S = I2C scan)", I2C_RETRY_MS);
+        for (uint32_t t0 = millis(); millis() - t0 < I2C_RETRY_MS;) {
+            if (s_init_idle) s_init_idle();
+            delay(10);
+        }
     }
     logf("I2C init done");
     delay(20);
@@ -318,5 +324,9 @@ void dumpRegs() {
     s_esB.dump();
 #endif
 }
+
+void scanI2C() { ES7210::scanBus(); }
+
+void setInitIdle(void (*fn)()) { s_init_idle = fn; }
 
 }  // namespace capture

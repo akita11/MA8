@@ -30,6 +30,15 @@ static volatile bool s_sink = false;
 static volatile uint32_t s_dropped = 0;
 static volatile uint64_t s_captured = 0;
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
+static void (*s_init_idle)() = nullptr;
+static bool s_wire = false;  // Wire (ES7210 I2C) begun
+
+// R / S also when begin() stopped before the I2C init (e.g. I2S init failed)
+static void ensureWire() {
+    if (s_wire) return;
+    s_wire = Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL, I2C_FREQ_HZ);
+    if (!s_wire) logf("I2C bus begin NG (SDA=G%d SCL=G%d)", PIN_I2C_SDA, PIN_I2C_SCL);
+}
 static uint32_t s_peak[NUM_CH];  // |sample| scaled to 32bit full scale
 
 static i2s_chan_handle_t s_rxA = nullptr;
@@ -45,7 +54,11 @@ static bool newChannel(i2s_port_t port, i2s_role_t role, int din, i2s_chan_handl
     i2s_chan_config_t cc = I2S_CHANNEL_DEFAULT_CONFIG(port, role);
     cc.dma_desc_num = I2S_DMA_BUFS;
     cc.dma_frame_num = I2S_DMA_FRAMES;
-    if (i2s_new_channel(&cc, nullptr, h) != ESP_OK) return false;
+    esp_err_t e = i2s_new_channel(&cc, nullptr, h);
+    if (e != ESP_OK) {
+        logf("I2S%d new channel NG: %s", (int)port, esp_err_to_name(e));
+        return false;
+    }
 
     const bool master = (role == I2S_ROLE_MASTER);
     i2s_tdm_config_t tc = {
@@ -64,7 +77,18 @@ static bool newChannel(i2s_port_t port, i2s_role_t role, int din, i2s_chan_handl
             },
     };
     tc.clk_cfg.mclk_multiple = (i2s_mclk_multiple_t)MCLK_MULTIPLE;  // ES7210 clock setting assumes this
-    return i2s_channel_init_tdm_mode(*h, &tc) == ESP_OK;
+    // Clock source APLL for both ports. The default picks XTAL (40 MHz) on chips before hw_ver3
+    // (PLL_F160M is v3 only), but the slave needs 8 x BCLK internally: 48 kHz x 4 slots x 32 bit x 8
+    // = 49.152 MHz -> "sample rate is too large". The slave sets the APLL first (2 x 49.152 MHz);
+    // the master then divides the same APLL down to an exact MCLK (24.576 MHz, no fractional divider).
+    tc.clk_cfg.clk_src = I2S_CLK_SRC_APLL;
+    e = i2s_channel_init_tdm_mode(*h, &tc);
+    if (e != ESP_OK) {
+        logf("I2S%d TDM init NG (%s, %d Hz, %d bit slots, MCLK %d x Fs): %s", (int)port, master ? "master" : "slave",
+             SAMPLE_RATE_HZ, SLOT_BITS, MCLK_MULTIPLE, esp_err_to_name(e));
+        return false;
+    }
+    return true;
 }
 
 static bool installI2S() {
@@ -197,13 +221,21 @@ static void captureTask(void*) {
 
 // -------------------------------------------------------------------------------- API
 bool begin() {
-    s_bufA = (uint8_t*)heap_caps_malloc(I2S_BLOCK_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    s_esA.setAddr(ES7210_ADDR_A);
+    s_esB.setAddr(ES7210_ADDR_B);
+    s_bufA =(uint8_t*)heap_caps_malloc(I2S_BLOCK_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
 #ifndef SINGLE_ES7210
     s_bufB = (uint8_t*)heap_caps_malloc(I2S_BLOCK_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (!s_bufB) return false;
+    if (!s_bufB) {
+        logf("capture: buffer B alloc NG");
+        return false;
+    }
 #endif
     s_out = (uint8_t*)heap_caps_malloc(I2S_DMA_FRAMES * FRAME_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (!s_bufA || !s_out) return false;
+    if (!s_bufA || !s_out) {
+        logf("capture: buffer alloc NG");
+        return false;
+    }
 
     uint8_t* mem = nullptr;
     size_t bytes = 0;
@@ -215,10 +247,18 @@ bool begin() {
         bytes = RING_BYTES_SRAM;
         mem = (uint8_t*)heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     }
-    if (!s_ring.init(mem, bytes, FRAME_BYTES)) return false;
+    if (!s_ring.init(mem, bytes, FRAME_BYTES)) {
+        logf("capture: ring buffer alloc NG (%u bytes)", (unsigned)bytes);
+        return false;
+    }
 
     s_st.i2s_ok = installI2S();
-    if (!s_st.i2s_ok) return false;
+    if (!s_st.i2s_ok) {
+        // the ES7210s are not configured without clocks; open the I2C bus anyway for R / S
+        logf("capture: I2S init NG -> ES7210 not configured (R / S still work)");
+        ensureWire();
+        return false;
+    }
     // start the clocks: MCLK must be running before the ES7210 is configured
 #ifndef SINGLE_ES7210
     i2s_channel_enable(s_rxB);
@@ -230,7 +270,8 @@ bool begin() {
     for (uint32_t attempt = 1;; attempt++) {
         logf("I2C init #%lu: SDA=G%d SCL=G%d %d Hz", (unsigned long)attempt, PIN_I2C_SDA, PIN_I2C_SCL, I2C_FREQ_HZ);
         if (attempt > 1) Wire.end();  // start again from a free bus
-        if (!Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL, I2C_FREQ_HZ)) logf("  I2C bus begin NG");
+        s_wire = Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL, I2C_FREQ_HZ);
+        if (!s_wire) logf("  I2C bus begin NG");
         if (!s_st.es_a) {
             logf("ES7210 A:");
             s_st.es_a = s_esA.begin(ES7210_ADDR_A, SAMPLE_RATE_HZ, SLOT_BITS, s_gain, MIC_BIAS_MV, MCLK_MULTIPLE);
@@ -244,8 +285,11 @@ bool begin() {
 #else
         if (s_st.es_a) break;
 #endif
-        logf("I2C init failed, retry in %d ms", I2C_RETRY_MS);
-        delay(I2C_RETRY_MS);
+        logf("I2C init failed, retry in %d ms (commands: R = registers, S = I2C scan)", I2C_RETRY_MS);
+        for (uint32_t t0 = millis(); millis() - t0 < I2C_RETRY_MS;) {
+            if (s_init_idle) s_init_idle();
+            delay(10);
+        }
     }
     logf("I2C init done");
     delay(20);
@@ -286,10 +330,19 @@ bool setGain(float db) {
 float gain() { return s_gain; }
 
 void dumpRegs() {
+    ensureWire();
     s_esA.dump();
 #ifndef SINGLE_ES7210
     s_esB.dump();
 #endif
 }
+
+void scanI2C() {
+    ensureWire();
+    logf("I2C scan: SDA=G%d SCL=G%d %d Hz", PIN_I2C_SDA, PIN_I2C_SCL, I2C_FREQ_HZ);
+    ES7210::scanBus();
+}
+
+void setInitIdle(void (*fn)()) { s_init_idle = fn; }
 
 }  // namespace capture

@@ -9,8 +9,11 @@ USB Audio デバイス（8chマイクアレイなど）から録音して WAV �
     # デバイス一覧を表示
     python record_8ch.py --list
 
-    # デバイス名の一部で指定して 10 秒録音（32kHz / 16bit / 8ch 固定）
+    # デバイス名の一部で指定して 10 秒録音（既定: 32kHz / 16bit / 8ch = StampS3）
     python record_8ch.py -d "MA8" -t 10 -o out.wav
+
+    # Stamp-P4（48kHz / 24bit）
+    python record_8ch.py -d 12 -t 10 -r 48000 -b 24 --exclusive
 
     # デバイス番号で指定、時間指定なし（Ctrl+C で停止）
     python record_8ch.py -d 12
@@ -32,11 +35,26 @@ import numpy as np
 import sounddevice as sd
 import soundfile as sf
 
-# 録音フォーマット（固定）
-SAMPLE_RATE = 32000   # Hz (firmware SAMPLE_RATE_HZ)
+# 録音フォーマットの既定値（ファームの SAMPLE_RATE_HZ / SAMPLE_BITS に合わせる）
+#   StampS3: 32000 Hz / 16 bit（既定）   Stamp-P4: 48000 Hz / 24 bit（-r 48000 -b 24）
+SAMPLE_RATE = 32000   # Hz
 BITS = 16
-DTYPE = "int16"       # sounddevice の型
-SUBTYPE = "PCM_16"    # soundfile の WAV サブタイプ
+# ビット幅 -> (sounddevice の型, soundfile の WAV サブタイプ)
+#   24bit はデバイスと同じ 3 バイト形式（int24）で受け取り、int32（下位 8bit が 0）に直して
+#   WAV には 24bit で書く。int32 で要求すると、WASAPI 排他モードでは形式が一致せず開けない。
+BIT_FORMATS = {
+    16: ("int16", "PCM_16"),
+    24: ("int24", "PCM_24"),
+    32: ("int32", "PCM_32"),
+}
+
+
+def int24_to_int32(buf, frames, channels):
+    """3 バイト（リトルエンディアン）のサンプル列を、上位に詰めた int32 の (frames, channels) 配列にする"""
+    b = np.frombuffer(buf, dtype=np.uint8, count=frames * channels * 3).reshape(frames, channels, 3)
+    x = np.zeros((frames, channels, 4), dtype=np.uint8)
+    x[:, :, 1:] = b
+    return x.view("<i4").reshape(frames, channels)
 
 
 def list_devices():
@@ -75,6 +93,10 @@ def main():
     p.add_argument("--list", action="store_true", help="入力デバイス一覧を表示して終了")
     p.add_argument("-d", "--device", help="デバイス番号 または 名前の一部")
     p.add_argument("-c", "--channels", type=int, default=8, help="チャンネル数 (既定: 8)")
+    p.add_argument("-r", "--rate", type=int, default=SAMPLE_RATE,
+                   help=f"サンプリング周波数 Hz (既定: {SAMPLE_RATE}。Stamp-P4 は 48000)")
+    p.add_argument("-b", "--bits", type=int, default=BITS, choices=sorted(BIT_FORMATS),
+                   help=f"ビット幅 (既定: {BITS}。Stamp-P4 は 24)")
     p.add_argument("-t", "--duration", type=float, default=None,
                    help="録音秒数（省略時は Ctrl+C まで）")
     p.add_argument("-o", "--output", default=None,
@@ -92,7 +114,7 @@ def main():
         return
 
     device = find_device(args.device, args.channels)
-    dtype, subtype, rate = DTYPE, SUBTYPE, SAMPLE_RATE
+    (dtype, subtype), rate = BIT_FORMATS[args.bits], args.rate
     out = args.output or datetime.now().strftime("rec_%Y%m%d_%H%M%S.wav")
 
     extra = None
@@ -111,17 +133,24 @@ def main():
 
     dev_name = sd.query_devices(device, "input")["name"]
     print(f"デバイス : {dev_name}")
-    print(f"設定     : {args.channels}ch / {rate}Hz / {BITS}bit"
+    print(f"設定     : {args.channels}ch / {rate}Hz / {args.bits}bit"
           + ("（WASAPI 排他モード）" if args.exclusive else ""))
     print(f"出力     : {out}")
 
     q = queue.Queue()
     status_log = []
 
+    raw = dtype == "int24"  # int24 は numpy 配列では受け取れないので、バイト列で受け取る
+
     def callback(indata, frames, time_info, status):
         if status:
             status_log.append(str(status))  # オーバーフロー等を記録
-        q.put(indata.copy())
+        if raw:
+            q.put(int24_to_int32(indata, frames, args.channels))
+        else:
+            q.put(indata.copy())
+
+    stream_class = sd.RawInputStream if raw else sd.InputStream
 
     total_frames = int(args.duration * rate) if args.duration else None
     written = 0
@@ -129,9 +158,9 @@ def main():
     # 録音しながら逐次ファイルへ書き出す（長時間録音でもメモリを消費しない）
     with sf.SoundFile(out, mode="w", samplerate=rate,
                       channels=args.channels, subtype=subtype) as f:
-        with sd.InputStream(device=device, channels=args.channels,
-                            samplerate=rate, dtype=dtype, extra_settings=extra,
-                            blocksize=args.blocksize, callback=callback):
+        with stream_class(device=device, channels=args.channels,
+                          samplerate=rate, dtype=dtype, extra_settings=extra,
+                          blocksize=args.blocksize, callback=callback):
             print("録音中... (Ctrl+C で停止)")
             t0 = time.time()
             try:
@@ -172,7 +201,7 @@ def main():
               f"(例: {status_log[0]})。blocksize を大きくすると改善する場合があります。")
 
     if args.split:
-        data, sr = sf.read(out, dtype=dtype, always_2d=True)
+        data, sr = sf.read(out, dtype="int32" if raw else dtype, always_2d=True)
         base = out[:-4] if out.lower().endswith(".wav") else out
         for ch in range(data.shape[1]):
             name = f"{base}_ch{ch + 1}.wav"

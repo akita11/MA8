@@ -25,7 +25,10 @@ struct Status {
     bool i2s_ok = false;
 };
 
-bool begin();                   // I2S + ES7210 init, start capture task
+bool begin();                   // I2S + ES7210 init (repeated until it succeeds), start capture task
+// Called about every 10 ms while begin() waits for the next ES7210 init attempt
+// (main handles the debug commands R / S there: setup() has not returned yet)
+void setInitIdle(void (*fn)());
 const Status& status();
 
 FrameRing& ring();
@@ -43,5 +46,6 @@ bool setGain(float db);         // both ES7210
 float gain();
 
 void dumpRegs();                // log the registers of the ES7210(s) and check them (serial command 'R')
+void scanI2C();                 // log the addresses that answer on the ES7210 I2C bus (serial command 'S')
 
 }  // namespace capture

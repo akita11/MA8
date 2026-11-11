@@ -45,11 +45,7 @@
 //#define DEFAULT_OUT_MODE OUT_MODE_DEBUG_UART // default output mode at boot (can be changed by button / touch)
 
 #ifndef DEFAULT_OUT_MODE
-#if defined(MA8_BOARD_STAMPS3)
-#define DEFAULT_OUT_MODE    OUT_MODE_USB_AUDIO  // mode at boot (G0 long press: USB Audio <-> SD)
-#else
-#define DEFAULT_OUT_MODE    OUT_MODE_SD // mode at boot (can be changed by button / touch)
-#endif
+#define DEFAULT_OUT_MODE    OUT_MODE_USB_AUDIO  // mode at boot (StampS3: G0 long press USB Audio <-> SD)
 #endif
 
 // ------------------------------------------------------------------ ES7210 analog
@@ -239,25 +235,15 @@
 #define BYTES_PER_SEC       (SAMPLE_RATE_HZ * FRAME_BYTES)
 
 #if defined(MA8_BOARD_STAMPP4)
-// USB Audio (UAC2, high speed): one iso packet <= 1024 bytes every 2^(bInterval-1) microframes.
-// The longest interval whose packet fits is used (fewer interrupts).
-#define UAC_PKT_FRAMES_US(us)   ((SAMPLE_RATE_HZ * (us) + 999999) / 1000000 + 1)
+// USB Audio (UAC2, high speed): one iso packet every microframe (bInterval 1 = 125 us), as most
+// UAC2 devices that work with the Windows usbaudio2 driver do. (bInterval 3 = 500 us with 600-byte
+// packets enumerated fine, but Windows could not open the stream.) 48 kHz: 6 frames per packet.
 #define UAC_HS_MAX_PKT          1024
-#if UAC_PKT_FRAMES_US(1000) * FRAME_BYTES <= UAC_HS_MAX_PKT
-#define UAC_BINTERVAL           4       // 1 ms
-#define UAC_PKTS_PER_SEC        1000
-#elif UAC_PKT_FRAMES_US(500) * FRAME_BYTES <= UAC_HS_MAX_PKT
-#define UAC_BINTERVAL           3       // 500 us
-#define UAC_PKTS_PER_SEC        2000
-#elif UAC_PKT_FRAMES_US(250) * FRAME_BYTES <= UAC_HS_MAX_PKT
-#define UAC_BINTERVAL           2       // 250 us
-#define UAC_PKTS_PER_SEC        4000
-#else
 #define UAC_BINTERVAL           1       // 125 us
 #define UAC_PKTS_PER_SEC        8000
-#endif
 #define UAC_MAX_FRAMES_PER_PKT  ((SAMPLE_RATE_HZ + UAC_PKTS_PER_SEC - 1) / UAC_PKTS_PER_SEC + 1)
 #define UAC_MAX_PKT_BYTES       (UAC_MAX_FRAMES_PER_PKT * FRAME_BYTES)
+static_assert(UAC_MAX_PKT_BYTES <= UAC_HS_MAX_PKT, "USB audio packet larger than 1024 bytes");
 #define USB_AUDIO_AVAILABLE     1
 #else
 // USB Audio (UAC1, full speed): the ESP32-S3 USB FIFO is only 1 KB in total.

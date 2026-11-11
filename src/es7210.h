@@ -17,6 +17,7 @@ public:
     bool present() const { return present_; }
     bool setGain(float gain_db);            // all 4 channels
     uint8_t addr() const { return addr_; }
+    void setAddr(uint8_t a) { addr_ = a; }  // for dump() before begin()
     bool readReg(uint8_t reg, uint8_t* val);  // false: no two matching reads (bus errors)
     bool writeReg(uint8_t reg, uint8_t val);
 
