@@ -5,13 +5,6 @@
 
 #include "config.h"
 
-#if SERIAL_USE_RAW_EP && (ARDUINO_USB_MODE == 0)
-#include "esp32-hal-tinyusb.h"
-#include "device/usbd_pvt.h"
-// Arduino-ESP32 2.x USBCDC uses fixed endpoints: notif 0x85, OUT 0x03, IN 0x84
-#define CDC_EP_IN 0x84
-#endif
-
 namespace serial_stream {
 
 #define PKT_HDR 16
@@ -48,32 +41,13 @@ bool sendPacket(const uint8_t* frames, size_t n, uint32_t seq) {
     uint8_t* p = s_buf[s_cur];
     size_t len = build(p, frames, n, seq);
 
-#if SERIAL_USE_RAW_EP && (ARDUINO_USB_MODE == 0)
-    // Bypass the 64-byte CDC TX FIFO: one transfer of the whole packet on the bulk IN EP.
-    // Double buffered: the buffer of the previous transfer is not touched until it completes.
-    uint32_t t0 = millis();
-    while (!usbd_edpt_claim(0, CDC_EP_IN)) {
-        if (!tud_cdc_connected() || millis() - t0 > 500) {
-            s_errors++;
-            return false;
-        }
-        vTaskDelay(1);
-    }
-    if (!usbd_edpt_xfer(0, CDC_EP_IN, p, len)) {
-        usbd_edpt_release(0, CDC_EP_IN);
-        s_errors++;
-        return false;
-    }
-    s_cur ^= 1;
-    return true;
-#else
+    s_cur ^= 1;  // (USB HS: Serial.write() is fast enough)
     size_t w = Serial.write(p, len);
     if (w != len) {
         s_errors++;
         return false;
     }
     return true;
-#endif
 }
 
 }  // namespace serial_stream

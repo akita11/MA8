@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "allow": [
+      "PowerShell(Get-ChildItem \"$env:USERPROFILE\\\\.platformio\\\\packages\\\\framework-arduinoespressif32\\\\tools\\\\sdk\\\\esp32s3\\\\include\\\\espcoredump\" -Recurse -Filter esp_core_dump_summary_port.h | ForEach-Object { $_.FullName; Get-Content $_.FullName | Select-String -Pattern \"uint|bool|typedef|define\" | ForEach-Object { \"   \" + $_.Line } })",
+      "WebFetch(domain:uiflow-micropython.readthedocs.io)",
+      "WebSearch"
+    ]
+  }
+}

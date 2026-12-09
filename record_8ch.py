@@ -9,11 +9,8 @@ USB Audio デバイス（8chマイクアレイなど）から録音して WAV �
     # デバイス一覧を表示
     python record_8ch.py --list
 
-    # デバイス名の一部で指定して 10 秒録音（既定: 32kHz / 16bit / 8ch = StampS3）
+    # デバイス名の一部で指定して 10 秒録音（既定: 48kHz / 24bit / 8ch = MA8 の形式）
     python record_8ch.py -d "MA8" -t 10 -o out.wav
-
-    # Stamp-P4（48kHz / 24bit）
-    python record_8ch.py -d 12 -t 10 -r 48000 -b 24 --exclusive
 
     # デバイス番号で指定、時間指定なし（Ctrl+C で停止）
     python record_8ch.py -d 12
@@ -36,9 +33,9 @@ import sounddevice as sd
 import soundfile as sf
 
 # 録音フォーマットの既定値（ファームの SAMPLE_RATE_HZ / SAMPLE_BITS に合わせる）
-#   StampS3: 32000 Hz / 16 bit（既定）   Stamp-P4: 48000 Hz / 24 bit（-r 48000 -b 24）
-SAMPLE_RATE = 32000   # Hz
-BITS = 16
+#   MA8（Stamp-P4）: 48000 Hz / 24 bit
+SAMPLE_RATE = 48000   # Hz
+BITS = 24
 # ビット幅 -> (sounddevice の型, soundfile の WAV サブタイプ)
 #   24bit はデバイスと同じ 3 バイト形式（int24）で受け取り、int32（下位 8bit が 0）に直して
 #   WAV には 24bit で書く。int32 で要求すると、WASAPI 排他モードでは形式が一致せず開けない。
@@ -94,9 +91,9 @@ def main():
     p.add_argument("-d", "--device", help="デバイス番号 または 名前の一部")
     p.add_argument("-c", "--channels", type=int, default=8, help="チャンネル数 (既定: 8)")
     p.add_argument("-r", "--rate", type=int, default=SAMPLE_RATE,
-                   help=f"サンプリング周波数 Hz (既定: {SAMPLE_RATE}。Stamp-P4 は 48000)")
+                   help=f"サンプリング周波数 Hz (既定: {SAMPLE_RATE})")
     p.add_argument("-b", "--bits", type=int, default=BITS, choices=sorted(BIT_FORMATS),
-                   help=f"ビット幅 (既定: {BITS}。Stamp-P4 は 24)")
+                   help=f"ビット幅 (既定: {BITS})")
     p.add_argument("-t", "--duration", type=float, default=None,
                    help="録音秒数（省略時は Ctrl+C まで）")
     p.add_argument("-o", "--output", default=None,

@@ -1,8 +1,28 @@
 # MA8 引き継ぎメモ（VSCode の Claude 向け）
 
-作成日: 2026-10-20 / 更新: 2026-11-04（UART DBG の 8ch 出力、PC 移行）
+作成日: 2026-10-20 / 更新: 2026-12-07（Stamp-P4 専用に整理、plan261207.md の機能追加に着手）
 
 > 別の PC で作業を続けるときは、このファイルと README.md を読めば前提がわかるようにしてある。Claude Code のチャット履歴（`~/.claude/projects/.../*.jsonl`）は個人情報を含むので、公開リポジトリには置いていない。
+
+## 0a. 最新の状況（2026-12-07）
+
+- **Stamp-P4 専用に整理した。** StampS3（M5Capsule）用のコード（`src/s3/`、M5Unified／FastLED、ボタン・LED の UI、SPI の SD、UAC1）と設定を削除。必要なら git の履歴（`9820f23` 以前）を参照。§0 以降の StampS3 の記述は経緯として残している。
+- プロジェクトをリポジトリ直下に移した（`p4/platformio.ini` → `platformio.ini`、`p4/variants/` → `variants/`）。`pio run` だけでビルドできる。`core_dir = ~/.platformio-pioarduino` は維持。
+- 既定の録音形式を 48kHz / 24bit にした（config.h）。
+- StampS3 版で解決した USB Audio の問題（dcd_esp32sx の iso 対応、割り込みでの送信、ログ抑止）と、Stamp-P4 版の調整（I2S を APLL に、UAC2 の bInterval 1 / bmChannelConfig 0x63F）は README とコードのコメントに記載。
+- **plan261207.md**（SD 録音、GPS・IMU、スケジュール録音、Wi-Fi でスマホから設定・確認）に着手。
+  - Wi-Fi は Stamp-AddOn C6 For P4（ESP32-C6、ESP-Hosted over SDIO：CLK=G43, CMD=G44, D0〜D3=G45〜G48, RST=G42）。
+  - ESP32-P4 の SDMMC コントローラは 1 つで、Wi-Fi（SDIO、スロット 1）と SD カード（SDMMC スロット 1）がぶつかる見込み。スロット 0 は固定ピン（G39〜G44）で C6 のピンと重なるので使えない。→ テストファーム `sd-wifi-test`（`src/test/sd_wifi_test.cpp`）で、両立できるかと、SPI モードの SD の書き込み速度を確認中。
+  - **決定（2026-12-07）: SD と Wi-Fi は同時に使わない**（Wi-Fi は録音していないときだけ）。SD は SDMMC 4bit のまま。
+  - **ピン配置（確定）**: GPS（M5Stack GPS Unit v1.1、UART）は GPS TXD → **G15**（LPG15、DIP）、GPS RXD ← **G14**（LPG14、SMT パッド、任意）。IMU（M5Stack 6-Axis IMU Unit、MPU6886、0x68）は ES7210 と同じ I2C（G26/G27）。DIP ピン 15 本はすべて使用。ピンマップ: https://m5stack-doc.oss-cn-shenzhen.aliyuncs.com/1218/S013-stamp-p4-pinmap.jpg
+- **2026-12-08 実装（ビルドのみ確認、実機は未確認）**: スイッチ **G16**・WS2812 **G18**（SMT パッド）。
+  - `USE_GPS` / `USE_IMU`（config.h、1/0）。GPS は Serial2 で NMEA（RMC/GGA）を常時解析し、1 時間ごと（`SENSOR_INTERVAL_SEC`）に IMU を測ってから GPS の有効 RMC を 3 回待って `settimeofday`（UTC）。TZ は `JST-9`。結果は `/MA8/SENSORS.CSV`。GPS の速度は 115200（v1.1）で、NMEA が来なければ 9600 と交互に試す。
+  - 録音ファイル名は開始時刻（`/MA8/YYYYMMDD_hhmmss.WAV`、分割ファイルは t0 + n×600 秒）。WAV に LIST/INFO（ICRD = 開始時刻、ICMT = 設定・GPS・IMU）。
+  - スケジュール（最大 8 件、曜日マスク・開始分・長さ分、NVS 保存）。時間帯に入ると SD 録音、終わると元のモードへ戻る。
+  - 長押しで Wi-Fi（AP「MA8-xxxx」/ ma8setup、http://192.168.4.1/）。Wi-Fi 中は SD をアンマウント。Wi-Fi 終了後に SD をマウントできなければ再起動（時計と NVS は残る）。
+  - `SW_DEBUG_ACTIONS`: クリック = 録音開始/停止、ダブルクリック = GPS/IMU 取得。LED（FastLED 3.10）の色は README §3。
+  - シリアルコマンド追加: `t` 状態、`a` 測定、`n` NMEA エコー、`w` Wi-Fi、`p<en>:<list>` スケジュール設定。
+  - 省電力（2026-12-09）: IMU は測定時以外スリープ（従来どおり）。GPS は 5V をロードスイッチで入り切り（`PIN_GPS_PWR` = **G20** パッド、H = ON）、測定の間だけ ON。OFF 中は G14/G15 を入力にする。スイッチなしの代替として `GPS_STANDBY_CMD 1`（CASIC `$PCAS12,<秒>` 待機 + `$PCAS10,0` ホットスタート）も用意したが、AT6668 で効くかはネットで確認できず未検証。
 
 ## 0. 直近の作業（2026-11-04）
 

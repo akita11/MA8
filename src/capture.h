@@ -3,7 +3,6 @@
 // The capture task reads both ports block by block, merges them into 8ch frames
 // (CH1..4 = A, CH5..8 = B), converts to SAMPLE_BITS and pushes the frames into the ring.
 // With SINGLE_ES7210 only ES7210 A / I2S0 is used (4ch frames).
-//   src/s3/capture.cpp : StampS3, legacy driver/i2s.h (Arduino 2.0.x / IDF 4.4)
 //   src/p4/capture.cpp : Stamp-P4, driver/i2s_tdm.h (Arduino 3.x / IDF 5)
 
 #include <stdint.h>

@@ -6,16 +6,6 @@
 #include "config.h"
 #include "log.h"
 
-#if USE_M5UNIFIED && I2C_USE_M5_EX_I2C
-#include <M5Unified.h>
-static bool i2cWrite(uint8_t addr, uint8_t reg, uint8_t val) {
-    return M5.Ex_I2C.writeRegister8(addr, reg, val, I2C_FREQ_HZ);
-}
-static bool i2cRead(uint8_t addr, uint8_t reg, uint8_t* v) {
-    return M5.Ex_I2C.readRegister(addr, reg, v, 1, I2C_FREQ_HZ);
-}
-static bool i2cProbe(uint8_t addr) { return M5.Ex_I2C.scanID(addr, I2C_FREQ_HZ); }
-#else
 #include <Wire.h>
 static bool i2cWrite(uint8_t addr, uint8_t reg, uint8_t val) {
     Wire.beginTransmission(addr);
@@ -35,7 +25,6 @@ static bool i2cProbe(uint8_t addr) {
     Wire.beginTransmission(addr);
     return Wire.endTransmission() == 0;
 }
-#endif
 
 // ---- register map (subset)
 enum : uint8_t {

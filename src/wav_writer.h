@@ -8,7 +8,10 @@
 
 class WavWriter {
 public:
-    bool open(fs::FS& fs, const char* path, uint32_t sample_rate, uint16_t channels, uint16_t bits);
+    // info: optional LIST/INFO texts placed between "fmt " and "data" (fixed at open):
+    //   icrd = creation date ("2026-12-08T09:30:00+09:00"), icmt = comment (GPS / IMU / settings)
+    bool open(fs::FS& fs, const char* path, uint32_t sample_rate, uint16_t channels, uint16_t bits,
+              const char* icrd = nullptr, const char* icmt = nullptr);
     size_t write(const uint8_t* data, size_t bytes);
     void updateHeader();  // write current sizes into the header and flush
     void close();
@@ -18,6 +21,8 @@ public:
 private:
     void writeHeader();
     File file_;
+    uint8_t info_[256];      // LIST chunk (complete), written after "fmt "
+    uint16_t info_len_ = 0;
     uint32_t data_bytes_ = 0;
     uint32_t sample_rate_ = 0;
     uint16_t channels_ = 1;

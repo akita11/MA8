@@ -1,37 +1,32 @@
 // MA8 : ES7210 x 2, 8ch simultaneous sampling recorder
 //   CH1..4 : ES7210 A (I2S0 master)   CH5..8 : ES7210 B (I2S1 slave)
 //   SINGLE_ES7210 : ES7210 A only, 4ch (test build)
-//   Boards : M5StampS3 in M5Capsule (ESP32-S3)   /   M5Stack Stamp-P4 (ESP32-P4)
-//   Output : SD (WAV) / USB serial (binary) / USB Audio (S3: UAC1 FS, P4: UAC2 HS) / debug UART
+//   Board  : M5Stack Stamp-P4 (ESP32-P4)
+//   Output : SD (WAV) / USB serial (binary) / USB Audio (UAC2 HS) / debug UART
+//   Extras : GPS (time + position), IMU (level), scheduled SD recording set from a phone over Wi-Fi,
+//            switch (long press: Wi-Fi), WS2812 status LED
 
 #include <Arduino.h>
+#include <SD_MMC.h>
 #include <esp_system.h>
-#if defined(MA8_BOARD_STAMPS3)
-#include <esp_core_dump.h>
-#endif
+#include <sys/time.h>
+#include <time.h>
 
 #include "capture.h"
 #include "config.h"
+#include "gps.h"
+#include "imu.h"
 #include "log.h"
+#include "schedule.h"
 #include "serial_stream.h"
+#include "ui_io.h"
 #include "usb_audio.h"
 #include "wav_writer.h"
+#include "web_ui.h"
 
-#if USE_M5UNIFIED
-#include <FastLED.h>
-#include <M5Unified.h>
-#endif
-
-#if defined(MA8_BOARD_STAMPP4)
-#include <SD_MMC.h>
 static fs::FS& g_fs = SD_MMC;
 // On-board USB-C = USB Serial/JTAG (Arduino defines HWCDCSerial only with ARDUINO_USB_MODE=1)
 static HWCDC JtagSerial;
-#else
-#include <SD.h>
-#include <SPI.h>
-static fs::FS& g_fs = SD;
-#endif
 
 #if ARDUINO_USB_MODE != 0
 #error "Build with -DARDUINO_USB_MODE=0 (TinyUSB). See platformio.ini"
@@ -53,8 +48,8 @@ static const char* modeName(uint8_t m) {
     return "?";
 }
 
-// Logs go to the USB CDC, except while binary data is streamed on it.
-// Stamp-P4: also to the on-board USB-C (USB Serial/JTAG), which works without the HS connector.
+// Logs go to the USB CDC (HS), except while binary data is streamed on it,
+// and to the on-board USB-C (USB Serial/JTAG), which works without the HS connector.
 void logf(const char* fmt, ...) {
     char buf[160];
     va_list ap;
@@ -62,15 +57,40 @@ void logf(const char* fmt, ...) {
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
     if (!(g_mode == OUT_MODE_SERIAL && g_running)) Serial.println(buf);
-#if defined(MA8_BOARD_STAMPP4)
     JtagSerial.println(buf);
-#endif
 }
 
 static void setMsg(const char* s) {
     strncpy(g_msg, s, sizeof(g_msg) - 1);
     g_msg[sizeof(g_msg) - 1] = 0;
     logf("%s", s);
+}
+
+static uint32_t g_err_led_until = 0;  // LED error blink (SD failure) until this millis()
+static void errorBlink() { g_err_led_until = millis() + 3000; }
+
+// ============================================================================ clock
+// The system clock runs in UTC and is set from GPS (or, without GPS time, from the phone).
+// Local time (TIME_ZONE) is used for the file names and the schedule.
+enum : uint8_t { TS_NONE, TS_KEPT, TS_PHONE, TS_GPS };
+static uint8_t g_tsrc = TS_NONE;
+static time_t g_gps_sync = 0;  // last time set from GPS
+
+static const char* timeSrcName() {
+    switch (g_tsrc) {
+        case TS_KEPT: return "RTC (kept over reset)";
+        case TS_PHONE: return "phone";
+        case TS_GPS: return "GPS";
+    }
+    return "not set";
+}
+
+static bool timeValid() { return time(nullptr) > 1704067200; }  // after 2024-01-01
+
+static void fmtLocal(time_t t, char* buf, size_t len, const char* fmt = "%Y-%m-%d %H:%M:%S") {
+    struct tm lt;
+    localtime_r(&t, &lt);
+    strftime(buf, len, fmt, &lt);
 }
 
 // ============================================================================ SD (WAV)
@@ -81,19 +101,38 @@ static uint32_t g_part = 0;
 static uint64_t g_file_frames = 0;
 static uint32_t g_last_flush = 0;
 static char g_path[40] = "";
+static time_t g_rec_t0 = 0;  // clock at the recording start (0: clock not set)
 
 static bool sdMount() {
     if (g_sd_ok) return true;
-#if defined(MA8_BOARD_STAMPP4)
+    if (web_ui::active()) return false;  // the SDMMC host is used by the Wi-Fi add-on
     // SDMMC slot 1 through the GPIO matrix, 4bit, card powered from 3.3V (no on-chip LDO)
     SD_MMC.setPins(PIN_SD_CLK, PIN_SD_CMD, PIN_SD_D0, PIN_SD_D1, PIN_SD_D2, PIN_SD_D3);
     g_sd_ok = SD_MMC.begin("/sdcard", false, false, SD_MMC_KHZ);
-#else
-    SPI.begin(PIN_SD_SCK, PIN_SD_MISO, PIN_SD_MOSI, PIN_SD_CS);
-    g_sd_ok = SD.begin(PIN_SD_CS, SPI, SD_SPI_HZ);
-#endif
     if (g_sd_ok && !g_fs.exists(SD_DIR)) g_fs.mkdir(SD_DIR);
     return g_sd_ok;
+}
+
+static void sdUnmount() {
+    if (!g_sd_ok) return;
+    SD_MMC.end();
+    g_sd_ok = false;
+}
+
+// ---- GPS / IMU results (kept for the WAV comment, the sensor log and the web page)
+static gps::Fix g_fix;           // fix of the last successful GPS measurement
+static bool g_fix_ok = false;
+static imu::Result g_imu;        // last IMU measurement
+
+// WAV INFO comment: settings, clock source, last GPS fix, last IMU level
+static void buildComment(char* s, size_t len) {
+    int k = snprintf(s, len, "MA8 %dHz %dbit %dch gain %.1fdB; clock %s", SAMPLE_RATE_HZ, SAMPLE_BITS, NUM_CH,
+                     capture::gain(), timeSrcName());
+    if (g_fix_ok && k < (int)len)
+        k += snprintf(s + k, len - k, "; GPS %.6f,%.6f alt %.1fm sats %u hdop %.1f", g_fix.lat, g_fix.lon,
+                      g_fix.alt, g_fix.sats, g_fix.hdop);
+    if (g_imu.ok && k < (int)len)
+        snprintf(s + k, len - k, "; IMU pitch %.2f roll %.2f tilt %.2f deg", g_imu.pitch, g_imu.roll, g_imu.tilt);
 }
 
 static uint32_t nextSession() {
@@ -114,11 +153,28 @@ static uint32_t nextSession() {
     return mx + 1;
 }
 
+// File name = local start time of the file: /MA8/YYYYMMDD_hhmmss.WAV
+// (the start of part n is t0 + n x FILE_SPLIT_SEC, counted in samples, so a clock step from a GPS sync
+//  while recording does not move it). Without a clock: /MA8/Rssss_pp.WAV (session, part).
+// The WAV also carries LIST/INFO: ICRD = start time with the UTC offset, ICMT = settings / GPS / IMU.
 static bool openPart() {
-    snprintf(g_path, sizeof(g_path), SD_DIR "/R%04lu_%02lu.WAV", (unsigned long)g_session, (unsigned long)g_part);
+    char icrd[32] = "", icmt[190];
+    if (g_rec_t0) {
+        time_t t = g_rec_t0 + (time_t)g_part * FILE_SPLIT_SEC;
+        char base[24];
+        fmtLocal(t, base, sizeof(base), "%Y%m%d_%H%M%S");
+        snprintf(g_path, sizeof(g_path), SD_DIR "/%s.WAV", base);
+        for (int k = 1; k < 100 && g_fs.exists(g_path); k++)
+            snprintf(g_path, sizeof(g_path), SD_DIR "/%s_%d.WAV", base, k);
+        fmtLocal(t, icrd, sizeof(icrd), "%Y-%m-%dT%H:%M:%S%z");
+    } else {
+        snprintf(g_path, sizeof(g_path), SD_DIR "/R%04lu_%02lu.WAV", (unsigned long)g_session,
+                 (unsigned long)g_part);
+    }
+    buildComment(icmt, sizeof(icmt));
     g_file_frames = 0;
     g_last_flush = millis();
-    return g_wav.open(g_fs, g_path, SAMPLE_RATE_HZ, NUM_CH, SAMPLE_BITS);
+    return g_wav.open(g_fs, g_path, SAMPLE_RATE_HZ, NUM_CH, SAMPLE_BITS, icrd, icmt);
 }
 
 static bool sdStart() {
@@ -126,7 +182,8 @@ static bool sdStart() {
         setMsg("SD mount failed");
         return false;
     }
-    g_session = nextSession();
+    g_rec_t0 = timeValid() ? time(nullptr) : 0;
+    g_session = g_rec_t0 ? 0 : nextSession();
     g_part = 0;
     if (!openPart()) {
         setMsg("WAV open failed");
@@ -212,9 +269,7 @@ static void dbgWrite(const char* s, size_t len) { g_dbg.write((const uint8_t*)s,
 #else
 static void dbgWrite(const char* s, size_t len) {
     Serial.write((const uint8_t*)s, len);
-#if defined(MA8_BOARD_STAMPP4)
     JtagSerial.write((const uint8_t*)s, len);
-#endif
 }
 #endif
 static uint32_t g_dbg_n = 0;
@@ -391,18 +446,364 @@ static void setMode(uint8_t m) {
 
 [[maybe_unused]] static void nextMode() { setMode((g_mode + 1) % NUM_OUT_MODES); }
 
+// ============================================================================ SD recording (switch / schedule / 'r')
+// The mode before the recording (e.g. USB AUDIO) is restored when it stops.
+static uint8_t g_rec_return_mode = 0xFF;
+static bool g_sched_rec = false;     // the running recording was started by the schedule
+static bool g_sched_hold = false;    // stopped by hand inside a window: no restart until the window ends
+static uint32_t g_sched_fail_ms = 0; // last failed scheduled start (0: none)
+
+static bool recording() { return g_running && g_mode == OUT_MODE_SD; }
+
+static bool recStart(bool by_sched) {
+    if (web_ui::active()) {
+        setMsg("rec: Wi-Fi is on (SD not available)");
+        return false;
+    }
+    if (recording()) return true;
+    if (g_running) stopRun();  // serial stream / debug UART
+    uint8_t prev = g_mode;
+    if (g_mode != OUT_MODE_SD) setMode(OUT_MODE_SD);
+    startRun();
+    if (!g_running) {
+        errorBlink();
+        if (prev != OUT_MODE_SD) setMode(prev);
+        return false;
+    }
+    g_rec_return_mode = prev;
+    g_sched_rec = by_sched;
+    return true;
+}
+
+static void recStop() {
+    if (recording()) stopRun();
+    g_sched_rec = false;
+    if (g_rec_return_mode != 0xFF && g_rec_return_mode != g_mode) setMode(g_rec_return_mode);
+    g_rec_return_mode = 0xFF;
+}
+
+// stop from the switch / serial: a scheduled recording is not restarted inside the same window
+static void recStopByUser() {
+    if (g_sched_rec) g_sched_hold = true;
+    recStop();
+}
+
+// ============================================================================ GPS / IMU measurement
+// Every SENSOR_INTERVAL_SEC (and on request): IMU level at once, then wait for a GPS fix
+// (GPS_SETTLE_FIXES valid RMC) -> set the clock, keep the position. Result -> /MA8/SENSORS.CSV.
+static bool g_acq = false;           // waiting for the GPS fix
+static uint32_t g_acq_t0 = 0, g_acq_seq0 = 0;
+static uint32_t g_acq_due = 0;       // millis() of the next periodic measurement
+static uint32_t g_acq_led_until = 0; // keep the LED blinking at least until then
+
+static void syncClockFromGps(const gps::Fix& f) {
+    uint32_t ms = f.utc_ms + (millis() - f.rx_ms);  // time since the sentence arrived
+    struct timeval tv;
+    tv.tv_sec = f.utc + ms / 1000;
+    tv.tv_usec = (ms % 1000) * 1000;
+    time_t before = time(nullptr);
+    settimeofday(&tv, nullptr);
+    char s[24];
+    fmtLocal(tv.tv_sec, s, sizeof(s));
+    if (g_tsrc != TS_NONE) logf("clock: set from GPS %s (step %+lld s)", s, (long long)(tv.tv_sec - before));
+    else logf("clock: set from GPS %s", s);
+    g_tsrc = TS_GPS;
+    g_gps_sync = tv.tv_sec;
+}
+
+static void writeSensorLog() {
+    if (!sdMount()) return;  // no card / Wi-Fi on: not logged
+    static const char* path = SD_DIR "/SENSORS.CSV";
+    bool header = !g_fs.exists(path);
+    File f = g_fs.open(path, FILE_APPEND);
+    if (!f) return;
+    if (header)
+        f.println("local_time,clock,gps_fix,lat,lon,alt_m,sats,hdop,imu,pitch_deg,roll_deg,tilt_deg,ax_g,ay_g,az_g,"
+                  "temp_c");
+    char t[24] = "";
+    if (timeValid()) fmtLocal(time(nullptr), t, sizeof(t));
+    f.printf("%s,%s,%d,%.6f,%.6f,%.1f,%u,%.1f,%d,%.2f,%.2f,%.2f,%.4f,%.4f,%.4f,%.1f\n", t, timeSrcName(),
+             g_fix_ok ? 1 : 0, g_fix.lat, g_fix.lon, g_fix.alt, g_fix.sats, g_fix.hdop, g_imu.ok ? 1 : 0,
+             g_imu.pitch, g_imu.roll, g_imu.tilt, g_imu.ax, g_imu.ay, g_imu.az, g_imu.temp);
+    f.close();
+}
+
+static void finishAcquire(bool gps_ok) {
+    g_acq = false;
+    uint32_t next = SENSOR_INTERVAL_SEC;
+#if USE_GPS
+    if (!gps_ok && g_tsrc != TS_GPS) next = GPS_RETRY_SEC;  // no GPS time yet: try again soon
+    // low power until the next measurement (standby: wake by itself GPS_WAKE_LEAD_SEC before it)
+    gps::setPower(false, next > GPS_WAKE_LEAD_SEC ? next - GPS_WAKE_LEAD_SEC : 0);
+#else
+    (void)gps_ok;
+#endif
+    g_acq_due = millis() + next * 1000UL;
+    writeSensorLog();
+}
+
+static void startAcquire(const char* why) {
+#if USE_GPS || USE_IMU
+    logf("GPS/IMU: measure (%s)", why);
+    g_acq_led_until = millis() + 1500;
+#if USE_IMU
+    imu::Result r;
+    if (imu::measure(r, IMU_SAMPLES)) {
+        g_imu = r;
+        logf("IMU: pitch %.2f  roll %.2f  tilt %.2f deg  (%.3f, %.3f, %.3f g)  %.1f C", r.pitch, r.roll, r.tilt,
+             r.ax, r.ay, r.az, r.temp);
+    } else {
+        logf("IMU: no answer");
+    }
+#endif
+#if USE_GPS
+    gps::setPower(true);
+    g_acq = true;
+    g_acq_t0 = millis();
+    g_acq_seq0 = gps::validCount();
+#else
+    finishAcquire(false);
+#endif
+#else
+    (void)why;
+#endif
+}
+
+static void acquireService() {
+#if USE_GPS || USE_IMU
+#if USE_GPS
+    if (g_acq) {
+        if (gps::validCount() >= g_acq_seq0 + GPS_SETTLE_FIXES) {
+            const gps::Fix& f = gps::latest();
+            g_fix = f;
+            g_fix_ok = true;
+            syncClockFromGps(f);
+            logf("GPS: %.6f, %.6f  alt %.1f m  sats %u  hdop %.1f  (%lu s)", f.lat, f.lon, f.alt, f.sats, f.hdop,
+                 (unsigned long)((millis() - g_acq_t0) / 1000));
+            finishAcquire(true);
+        } else if (millis() - g_acq_t0 > GPS_FIX_TIMEOUT_SEC * 1000UL) {
+            logf("GPS: no fix in %d s (%lu sentences, %lu baud)", GPS_FIX_TIMEOUT_SEC,
+                 (unsigned long)gps::sentences(), (unsigned long)gps::baud());
+            finishAcquire(false);
+        }
+    }
+#endif
+    if (!g_acq && (int32_t)(millis() - g_acq_due) >= 0) startAcquire("periodic");
+#endif
+}
+
+// ============================================================================ schedule
+static void scheduleService() {
+    if (!timeValid() || web_ui::active()) return;
+    bool act = schedule::active(time(nullptr));
+    if (!act) {
+        g_sched_hold = false;
+        g_sched_fail_ms = 0;
+        if (g_sched_rec) {
+            logf("schedule: window end");
+            recStop();
+        }
+        return;
+    }
+    if (g_sched_rec || g_sched_hold || g_running) return;  // running, stopped by hand, or busy (manual / stream)
+    if (g_sched_fail_ms && millis() - g_sched_fail_ms < SCHED_RETRY_SEC * 1000UL) return;
+    logf("schedule: window start");
+    if (recStart(true)) g_sched_fail_ms = 0;
+    else g_sched_fail_ms = millis() | 1;
+}
+
+// ============================================================================ Wi-Fi (phone UI)
+// SD and Wi-Fi share the one SDMMC host: recording stops and the card is unmounted while Wi-Fi is on.
+static bool g_sd_before_wifi = false;
+static bool g_wifi_exit_req = false;
+
+static void statusJson(String& out);
+static void sdAfterWifi();
+static bool setClockFromPhone(time_t utc) {
+    if (g_tsrc == TS_GPS) return false;  // GPS time is used
+    struct timeval tv = {utc, 0};
+    settimeofday(&tv, nullptr);
+    g_tsrc = TS_PHONE;
+    char s[24];
+    fmtLocal(utc, s, sizeof(s));
+    logf("clock: set from the phone %s", s);
+    return true;
+}
+
+static void wifiOn() {
+    if (web_ui::active()) return;
+    if (recording()) {
+        logf("Wi-Fi: recording stopped (SD and Wi-Fi are not used together)");
+        recStop();  // a scheduled window resumes after Wi-Fi off
+    }
+    g_acq_led_until = 0;
+    g_sd_before_wifi = sdMount();
+    sdUnmount();
+    web_ui::Callbacks cb;
+    cb.statusJson = statusJson;
+    cb.measure = []() { startAcquire("phone"); };
+    cb.setTime = setClockFromPhone;
+    cb.scheduleSaved = []() { g_sched_hold = false; };
+    cb.exitRequest = []() { g_wifi_exit_req = true; };
+    g_wifi_exit_req = false;
+    if (!web_ui::start(cb)) {
+        setMsg("Wi-Fi start failed");
+        errorBlink();
+        sdAfterWifi();
+    }
+}
+
+// Is the SDMMC host free again after Wi-Fi? If the card cannot be mounted although it could before,
+// restart (the clock and the schedule are kept over a software reset).
+static void sdAfterWifi() {
+    if (g_sd_before_wifi && !sdMount()) {
+        logf("SD: mount failed after Wi-Fi -> restart");
+        delay(200);
+        ESP.restart();
+    }
+}
+
+static void wifiOff() {
+    if (!web_ui::active()) return;
+    web_ui::stop();
+    sdAfterWifi();
+}
+
+static void wifiService() {
+    if (!web_ui::active()) return;
+    web_ui::poll();
+    if (g_wifi_exit_req) {
+        g_wifi_exit_req = false;
+        delay(100);  // let the reply go out
+        wifiOff();
+    } else if (millis() - web_ui::lastRequestMs() > WIFI_IDLE_OFF_MIN * 60000UL) {
+        logf("Wi-Fi: no request for %d min", WIFI_IDLE_OFF_MIN);
+        wifiOff();
+    }
+}
+
+// ============================================================================ switch / LED
+static void switchService() {
+    switch (ui_io::pollSwitch()) {
+        case ui_io::SwEvent::LongPress:
+            if (web_ui::active()) wifiOff();
+            else wifiOn();
+            break;
+#ifdef SW_DEBUG_ACTIONS
+        case ui_io::SwEvent::Click:
+            if (recording()) recStopByUser();
+            else recStart(false);
+            break;
+        case ui_io::SwEvent::DoubleClick:
+            startAcquire("switch");
+            break;
+#endif
+        default: break;
+    }
+}
+
+// blue: Wi-Fi on   red: SD recording   yellow blink: GPS / IMU measurement   cyan: USB audio streaming
+// purple: serial / debug UART running   green: idle (clock set)   orange: idle (clock not set yet)
+// magenta fast blink: error (SD / Wi-Fi start failed)
+static void ledService() {
+    uint32_t now = millis();
+    uint32_t c;
+    if (web_ui::active()) c = 0x0000FF;
+    else if (recording()) c = 0xFF0000;
+    else if (g_running) c = 0x8000FF;
+    else if (g_mode == OUT_MODE_USB_AUDIO && usb_audio::streaming()) c = 0x00FFFF;
+    else c = timeValid() ? 0x00A000 : 0xFF6000;
+    if ((g_acq || (int32_t)(g_acq_led_until - now) > 0) && (now / 250) % 2) c = 0xFFC000;
+    if ((int32_t)(g_err_led_until - now) > 0) c = (now / 100) % 2 ? 0xFF00FF : 0;
+    ui_io::setLed(c);
+}
+
+// ============================================================================ status (web page / serial 't')
+static void statusJson(String& out) {
+    char t[24] = "", nx[24] = "", sync[24] = "", at[24] = "", list[SCHED_MAX * 20 + 1];
+    time_t now = time(nullptr);
+    if (timeValid()) fmtLocal(now, t, sizeof(t));
+    time_t n = timeValid() ? schedule::next(now) : 0;
+    if (n) fmtLocal(n, nx, sizeof(nx), "%m/%d(%a) %H:%M");
+    if (timeValid() && schedule::active(now)) strcpy(nx, "now (in a window)");
+    if (g_gps_sync) fmtLocal(g_gps_sync, sync, sizeof(sync));
+    schedule::toText(list, sizeof(list));
+    // IMU: a fresh reading for the page (the logged one is g_imu)
+    imu::Result im;
+#if USE_IMU
+    if (imu::present()) imu::measure(im, 16);
+#endif
+    if (g_imu.t) fmtLocal(g_imu.t, at, sizeof(at));
+    // GPS: live while it is on, otherwise the last measurement (it is in low power)
+    const bool gps_on = gps::powered();
+    const gps::Fix& f = gps_on ? gps::latest() : g_fix;
+    const bool f_valid = gps_on ? f.valid : g_fix_ok;
+    long next_s = g_acq ? 0 : (long)((int32_t)(g_acq_due - millis()) / 1000);
+    char b[1100];
+    snprintf(b, sizeof(b),
+             "{\"time\":\"%s\",\"tvalid\":%d,\"tsrc\":\"%s\",\"mode\":\"%s\",\"rec\":%d,\"file\":\"%s\",\"acq\":%d,"
+             "\"sched\":{\"en\":%d,\"list\":\"%s\",\"next\":\"%s\"},"
+             "\"gps\":{\"use\":%d,\"on\":%d,\"nextS\":%ld,\"baud\":%lu,\"nmea\":%lu,\"valid\":%d,\"lat\":%.6f,"
+             "\"lon\":%.6f,\"alt\":%.1f,\"sats\":%u,\"hdop\":%.1f,\"sync\":\"%s\"},"
+             "\"imu\":{\"use\":%d,\"ok\":%d,\"pitch\":%.2f,\"roll\":%.2f,\"tilt\":%.2f,\"ax\":%.4f,\"ay\":%.4f,"
+             "\"az\":%.4f,\"temp\":%.1f,\"at\":\"%s\"}}",
+             t, timeValid() ? 1 : 0, timeSrcName(), modeName(g_mode), recording() ? 1 : 0,
+             recording() ? g_path : "", g_acq ? 1 : 0, schedule::table().enabled, list, nx, USE_GPS,
+             gps_on ? 1 : 0, next_s, (unsigned long)gps::baud(), (unsigned long)gps::sentences(), f_valid ? 1 : 0,
+             f.lat, f.lon, f.alt,
+             f.sats, f.hdop, sync, USE_IMU, im.ok ? 1 : 0, im.pitch, im.roll, im.tilt, im.ax, im.ay, im.az, im.temp,
+             at);
+    out = b;
+}
+
+static void printStatus(Print& out) {
+    char t[24] = "not set", s[24] = "";
+    if (timeValid()) fmtLocal(time(nullptr), t, sizeof(t));
+    out.printf("clock: %s (%s, TZ %s)\n", t, timeSrcName(), TIME_ZONE);
+    if (g_gps_sync) {
+        fmtLocal(g_gps_sync, s, sizeof(s));
+        out.printf("  last GPS sync %s\n", s);
+    }
+#if USE_GPS
+    const gps::Fix& f = gps::latest();
+    out.printf("GPS: %s, %s  %.6f, %.6f  alt %.1f m  sats %u  hdop %.1f  (%lu sentences, %lu baud)%s\n",
+               gps::powered() ? "on" : "low power", f.valid ? "fix" : "no fix", f.lat, f.lon, f.alt, f.sats,
+               f.hdop, (unsigned long)gps::sentences(), (unsigned long)gps::baud(), g_acq ? "  [measuring]" : "");
+    if (g_fix_ok)
+        out.printf("  last fix: %.6f, %.6f  alt %.1f m  sats %u  hdop %.1f\n", g_fix.lat, g_fix.lon, g_fix.alt,
+                   g_fix.sats, g_fix.hdop);
+    if (!g_acq) out.printf("  next measurement in %ld s\n", (long)((int32_t)(g_acq_due - millis()) / 1000));
+#else
+    out.println("GPS: not used (USE_GPS 0)");
+#endif
+#if USE_IMU
+    if (g_imu.ok)
+        out.printf("IMU: pitch %.2f  roll %.2f  tilt %.2f deg  %.1f C\n", g_imu.pitch, g_imu.roll, g_imu.tilt,
+                   g_imu.temp);
+    else
+        out.printf("IMU: %s\n", imu::present() ? "not measured yet" : "no answer");
+#else
+    out.println("IMU: not used (USE_IMU 0)");
+#endif
+    char list[SCHED_MAX * 20 + 1];
+    schedule::toText(list, sizeof(list));
+    out.printf("schedule: %s  [%s]", schedule::table().enabled ? "on" : "off", list);
+    time_t n = timeValid() ? schedule::next(time(nullptr)) : 0;
+    if (n) {
+        fmtLocal(n, s, sizeof(s), "%m/%d %H:%M");
+        out.printf("  next %s", s);
+    }
+    out.printf("%s\n", g_sched_rec ? "  [recording]" : g_sched_hold ? "  [held]" : "");
+    out.printf("Wi-Fi: %s%s\n", web_ui::active() ? "on, " : "off", web_ui::active() ? web_ui::ssid() : "");
+}
+
 static float g_peak[NUM_CH];
 
 static void printInfo(Print& out) {
     const auto& st = capture::status();
     out.printf(
-        "{\"device\":\"MA8\",\"board\":\"%s\",\"rate\":%d,\"bits\":%d,\"channels\":%d,\"bytes\":%d,"
+        "{\"device\":\"MA8\",\"board\":\"Stamp-P4\",\"rate\":%d,\"bits\":%d,\"channels\":%d,\"bytes\":%d,"
         "\"gain\":%.1f,\"es7210_a\":%s,\"es7210_b\":%s,\"bclk_stops\":%s,\"mode\":\"%s\",\"usb_audio\":%s}\n",
-#if defined(MA8_BOARD_STAMPP4)
-        "Stamp-P4",
-#else
-        "StampS3",
-#endif
         SAMPLE_RATE_HZ, SAMPLE_BITS, NUM_CH, OUT_BYTES, capture::gain(), st.es_a ? "true" : "false",
         st.es_b ? "true" : "false", st.bclk_stops ? "true" : "false", modeName(g_mode),
         usb_audio::available() ? "true" : "false");
@@ -411,11 +812,10 @@ static void printInfo(Print& out) {
 // one status line with the peak level of each channel since the last UI update [dBFS]
 static void printLevels(Print& out) {
     char s[160];
-    int len = snprintf(s, sizeof(s), "%s %s drop:%lu ur:%lu pk:%lu pf:%lu ab:%lu |", modeName(g_mode),
+    int len = snprintf(s, sizeof(s), "%s %s drop:%lu ur:%lu pk:%lu |", modeName(g_mode),
                        g_running ? "RUN" : (usb_audio::streaming() ? "STREAM" : "IDLE"),
                        (unsigned long)capture::droppedFrames(), (unsigned long)usb_audio::underruns(),
-                       (unsigned long)usb_audio::packets(), (unsigned long)usb_audio::parityFixes(),
-                       (unsigned long)usb_audio::aborts());
+                       (unsigned long)usb_audio::packets());
     for (int c = 0; c < NUM_CH && len < (int)sizeof(s) - 8; c++) {
         float db = g_peak[c] > 1e-6f ? 20.0f * log10f(g_peak[c]) : -120.0f;
         len += snprintf(s + len, sizeof(s) - len, " %.0f", db < -99 ? -99.0f : db);
@@ -428,10 +828,14 @@ static void printLevels(Print& out) {
 //   i: info (JSON)    l: levels             g<dB>\n: gain
 //   R: ES7210 register dump + check against the written values   S: I2C bus scan
 //   (R / S / C also work while the ES7210 init is being retried)
-//   C: why the last boot ended (reset reason + core dump summary of a crash)
+//   C: why the last boot ended (reset reason)
+//   t: clock / GPS / IMU / schedule status   a: GPS + IMU measurement now   n: NMEA echo on / off
+//   w: Wi-Fi on / off (same as a long press)
+//   p<en>:<list>\n : set the schedule, e.g. p1:1,62,300,90;1,65,1080,60  (on,days,start min,length min;
+//                    days bit0 = Sun .. bit6 = Sat; 62 = Mon-Fri, 65 = Sat+Sun, 127 = every day)
 static void printCrashReport(Print& out);
 static void handleCommands(Stream& in) {
-    static char line[24];
+    static char line[SCHED_MAX * 20 + 8];
     static int len = 0;
     while (in.available()) {
         int ch = in.read();
@@ -445,14 +849,30 @@ static void handleCommands(Stream& in) {
             startRun();
             len = 0;
         } else if (ch == 'r') {
-            if (g_mode != OUT_MODE_SD) setMode(OUT_MODE_SD);
-            startRun();
+            recStart(false);
             len = 0;
         } else if (ch == 'u') {
             if (g_mode != OUT_MODE_USB_AUDIO) setMode(OUT_MODE_USB_AUDIO);
             len = 0;
         } else if (ch == 'x') {
-            stopRun();
+            if (recording()) recStopByUser();
+            else stopRun();
+            len = 0;
+        } else if (ch == 't' && !(g_mode == OUT_MODE_SERIAL && g_running)) {
+            printStatus(in);
+            len = 0;
+        } else if (ch == 'a') {
+            startAcquire("command");
+            len = 0;
+        } else if (ch == 'n') {
+            static bool echo = false;
+            echo = !echo;
+            gps::setEcho(echo ? &JtagSerial : nullptr);
+            logf("NMEA echo (USB-C): %s", echo ? "on" : "off");
+            len = 0;
+        } else if (ch == 'w') {
+            if (web_ui::active()) wifiOff();
+            else wifiOn();
             len = 0;
         } else if (ch == 'i' && !g_running) {
             printInfo(in);
@@ -472,6 +892,14 @@ static void handleCommands(Stream& in) {
         } else if (ch == '\n' || ch == '\r') {
             line[len] = 0;
             if (len > 1 && line[0] == 'g') capture::setGain(atof(line + 1));
+            if (len > 2 && line[0] == 'p' && line[2] == ':') {
+                if (schedule::fromText(line + 3, line[1] == '1') && schedule::save()) {
+                    g_sched_hold = false;
+                    printStatus(in);
+                } else {
+                    in.println("schedule: format error (p<0|1>:on,days,start,len;...)");
+                }
+            }
             len = 0;
         } else if (len < (int)sizeof(line) - 1) {
             line[len++] = (char)ch;
@@ -481,9 +909,7 @@ static void handleCommands(Stream& in) {
 
 static void handleSerialCommands() {
     handleCommands(Serial);
-#if defined(MA8_BOARD_STAMPP4)
     handleCommands(JtagSerial);
-#endif
     // host closed the port while streaming
     if (g_mode == OUT_MODE_SERIAL && g_running && !serial_stream::connected()) stopRun();
 }
@@ -500,100 +926,12 @@ static void handleInitCommands(Stream& in) {
 
 static void initIdle() {
     handleInitCommands(Serial);
-#if defined(MA8_BOARD_STAMPP4)
     handleInitCommands(JtagSerial);
-#endif
 }
-
-// ============================================================================ UI
-#if USE_M5UNIFIED  // ----- StampS3: one button + RGB LED (WS2812 by FastLED)
-// (M5.Led does not drive the LED with Arduino 2.0.x / IDF 4.4, so FastLED is used)
-static CRGB g_led[1];
-static bool g_init_ok = false;
-
-static void setLed(CRGB c) {
-    g_led[0] = c;
-    FastLED.show();
-}
-
-// yellow: I2C / ES7210 init in progress   red: capture init failed
-// blue: USB AUDIO mode (blinking while the host records)
-// green: SD mode / other modes (blinking while recording / running)
-static void drawUI() {
-    if (!g_init_ok) {
-        setLed(CRGB(40, 0, 0));
-        return;
-    }
-    bool act = g_running || (g_mode == OUT_MODE_USB_AUDIO && usb_audio::streaming());
-    bool blink = (millis() / 250) & 1;
-    CRGB on = (g_mode == OUT_MODE_USB_AUDIO) ? CRGB(0, 0, 40) : CRGB(0, 40, 0);
-    setLed((act && blink) ? CRGB::Black : on);
-}
-
-// long press: SD <-> USB AUDIO (from any other mode: SD). Stops a running recording first.
-static void toggleSdUsbAudio() {
-    uint8_t m = (g_mode == OUT_MODE_SD) ? OUT_MODE_USB_AUDIO : OUT_MODE_SD;
-    logf("long press: mode %s -> %s", modeName(g_mode), modeName(m));
-    setMode(m);
-    drawUI();
-}
-
-// OUT_MODE_SD: SD (WAV) recording start / stop.   OUT_MODE_USB_AUDIO: ignored (long press leaves it).
-// Other modes: UART DBG output on/off. Ignored while serial streaming (not interrupted by mistake).
-static void toggleRun() {
-    if (g_mode == OUT_MODE_USB_AUDIO) {
-        logf("short press ignored in USB AUDIO mode (long press: SD mode)");
-    } else if (g_mode == OUT_MODE_SD) {
-        if (g_running) stopRun();
-        else startRun();  // logs "SD rec: start" or why it failed (mount / open)
-    } else if (g_mode == OUT_MODE_DEBUG_UART && g_running) {
-        stopRun();
-        logf("debug UART: off (button)");
-    } else if (!g_running) {
-        if (g_mode != OUT_MODE_DEBUG_UART) setMode(OUT_MODE_DEBUG_UART);
-        startRun();
-    }
-}
-
-// Main button (BtnA: G42 in M5Capsule, G0 on a bare StampS3) or PIN_DEBUG_SW to GND, handled as one button
-// (on a bare StampS3 both are G0, so one press must not toggle twice).
-// Short press (released before LONG_PRESS_MS): SD recording start / stop in OUT_MODE_SD,
-//   UART DBG start / stop in the other modes (ignored in USB AUDIO).
-// Long press (held LONG_PRESS_MS, acts while still held): SD <-> USB AUDIO.
-// SERIAL / UART DBG can also be selected with the serial commands.
-static void handleInput() {
-    static bool stable = false, last = false;  // true = pressed
-    static uint32_t changed_ms = 0, pressed_ms = 0;
-    static bool long_done = false;
-    bool now = M5.BtnA.isPressed() || digitalRead(PIN_DEBUG_SW) == LOW;
-    if (now != last) {
-        last = now;
-        changed_ms = millis();
-    }
-    if (now != stable && millis() - changed_ms >= 30) {  // debounce
-        stable = now;
-        if (stable) {
-            pressed_ms = millis();
-            long_done = false;
-        } else if (!long_done) {
-            toggleRun();  // short press: on release
-        }
-    }
-    if (stable && !long_done && millis() - pressed_ms >= LONG_PRESS_MS) {
-        long_done = true;
-        toggleSdUsbAudio();
-    }
-}
-#else  // ----- Stamp-P4: no button / LED, serial commands only
-static void drawUI() {}
-static void handleInput() {}
-#endif
 
 // ============================================================================ setup / loop
-// ---- why the last boot ended. A panic goes to UART0 (G43) only, never to the USB CDC port, and
-// the CDC port is gone at the reset. The panic handler also writes a core dump to flash: read its
-// summary (task, PC, backtrace) at boot, keep it for the 'C' command and erase it.
-static char g_crash[480] = "";
+// ---- why the last boot ended (a panic is printed on UART0 = G37 at 115200 baud only)
+static char g_crash[80] = "";
 
 static const char* resetReasonName(esp_reset_reason_t r) {
     switch (r) {
@@ -613,45 +951,19 @@ static const char* resetReasonName(esp_reset_reason_t r) {
 
 static void readCrashReport() {
     esp_reset_reason_t r = esp_reset_reason();
-    int n = snprintf(g_crash, sizeof(g_crash), "last reset: %s (%d)", resetReasonName(r), (int)r);
-#if defined(MA8_BOARD_STAMPS3) && CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH && CONFIG_ESP_COREDUMP_DATA_FORMAT_ELF
-    if (esp_core_dump_image_check() == ESP_OK) {
-        static esp_core_dump_summary_t sum;
-        if (esp_core_dump_get_summary(&sum) == ESP_OK) {
-            n += snprintf(g_crash + n, sizeof(g_crash) - n,
-                          "\ncore dump: task '%s' PC 0x%08lx EXCCAUSE %lu EXCVADDR 0x%08lx\nBacktrace:",
-                          sum.exc_task, (unsigned long)sum.exc_pc, (unsigned long)sum.ex_info.exc_cause,
-                          (unsigned long)sum.ex_info.exc_vaddr);
-            for (uint32_t i = 0; i < sum.exc_bt_info.depth && i < 16 && n < (int)sizeof(g_crash) - 12; i++)
-                n += snprintf(g_crash + n, sizeof(g_crash) - n, " 0x%08lx", (unsigned long)sum.exc_bt_info.bt[i]);
-            if (sum.exc_bt_info.corrupted && n < (int)sizeof(g_crash) - 12)
-                n += snprintf(g_crash + n, sizeof(g_crash) - n, " |<-CORRUPTED");
-        }
-        esp_core_dump_image_erase();  // report each crash once
-    }
-#endif
+    snprintf(g_crash, sizeof(g_crash), "last reset: %s (%d)", resetReasonName(r), (int)r);
 }
 
 static void printCrashReport(Print& out) { out.println(g_crash); }
 
 void setup() {
     readCrashReport();
-#if USE_M5UNIFIED
-    auto cfg = M5.config();
-    cfg.internal_mic = false;  // I2S0/I2S1 are used by MA8
-    cfg.internal_spk = false;
-    cfg.internal_imu = false;
-    cfg.external_imu = false;  // Port A (G13/G15, I2C0) belongs to the ES7210s
-    cfg.external_rtc = false;
-    M5.begin(cfg);
-    pinMode(PIN_DEBUG_SW, INPUT_PULLUP);
-    FastLED.addLeds<WS2812B, PIN_RGB_LED, GRB>(g_led, 1);
-    setLed(CRGB(40, 30, 0));  // yellow: initializing (capture::begin() repeats the I2C init until it succeeds)
-#endif
     Serial.begin(115200);
-#if defined(MA8_BOARD_STAMPP4)
     JtagSerial.begin(115200);
-#endif
+    setenv("TZ", TIME_ZONE, 1);
+    tzset();
+    ui_io::begin();
+    ui_io::setLed(0x404040);  // white: starting (stays while the ES7210 init is retried)
     delay(300);
 
     logf("MA8: %d Hz, %d bit, %d ch, %d bytes/s", SAMPLE_RATE_HZ, SAMPLE_BITS, NUM_CH, BYTES_PER_SEC);
@@ -659,10 +971,6 @@ void setup() {
     capture::setInitIdle(initIdle);
     bool cap_ok = capture::begin();
     if (!cap_ok) logf("capture init failed");
-#if USE_M5UNIFIED
-    g_init_ok = cap_ok;
-    drawUI();  // green (red if the capture init failed)
-#endif
     const auto& st = capture::status();
 #ifdef SINGLE_ES7210
     logf("SINGLE_ES7210: ES7210 A only (CH1..4), I2S1 / ES7210 B not used");
@@ -681,14 +989,52 @@ void setup() {
 
     if (DEFAULT_OUT_MODE == OUT_MODE_SD) sdMount();
     setMode(DEFAULT_OUT_MODE);
+
+    // clock: survives a software reset (e.g. the restart after Wi-Fi), lost at power off -> GPS
+    if (timeValid()) {
+        g_tsrc = TS_KEPT;
+        char t[24];
+        fmtLocal(time(nullptr), t, sizeof(t));
+        logf("clock: %s (kept over reset, TZ %s)", t, TIME_ZONE);
+    } else {
+        logf("clock: not set (waits for GPS)");
+    }
+    schedule::load();
+    char list[SCHED_MAX * 20 + 1];
+    schedule::toText(list, sizeof(list));
+    logf("schedule: %s [%s]", schedule::table().enabled ? "on" : "off", list);
+#if USE_IMU
+    imu::begin();
+#endif
+#if USE_GPS
+    gps::begin();
+#else
+    gps::keepOff();
+#endif
+    g_acq_due = millis() + 2000;  // first GPS / IMU measurement shortly after boot
+    logf("switch G%d: long press = Wi-Fi%s, LED G%d", PIN_SW,
+#ifdef SW_DEBUG_ACTIONS
+         ", click = SD rec start/stop, double click = GPS/IMU",
+#else
+         "",
+#endif
+         PIN_LED);
 }
 
 void loop() {
-#if USE_M5UNIFIED
-    M5.update();
-#endif
-    handleInput();
     handleSerialCommands();
+#if USE_GPS
+    gps::poll();
+#endif
+    acquireService();
+    switchService();
+    wifiService();
+    static uint32_t last_sched = 0;
+    if (millis() - last_sched >= 1000) {
+        last_sched = millis();
+        scheduleService();
+    }
+    ledService();
 
     if (g_running) {
         if (g_mode == OUT_MODE_SD) sdService(false);
@@ -705,7 +1051,6 @@ void loop() {
     if (millis() - last_ui >= UI_UPDATE_MS) {
         last_ui = millis();
         capture::takePeaks(g_peak);
-        drawUI();
     }
     delay(1);
 }

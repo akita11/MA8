@@ -3,7 +3,7 @@
 //   * I2S slave (MCLK / SCLK / LRCK are supplied by the ESP32)
 //   * TDM (4 slots on SDOUT1/TDMOUT), I2S (Philips) framing
 //   * MCLK = 256 x N x Fs (N = 1, 2), single speed (8k .. 48kHz)
-//   * I2C: M5.Ex_I2C (USE_M5UNIFIED) or Arduino Wire (begun by the caller)
+//   * I2C: Arduino Wire (begun by the caller)
 // Register sequence follows Espressif esp-codec-dev / ESP-ADF es7210 driver.
 // begin() logs every step (logf) and verifies some registers by reading them back.
 

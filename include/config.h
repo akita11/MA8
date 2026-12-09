@@ -2,9 +2,7 @@
 // =====================================================================================
 // MA8 configuration
 //   ES7210 x 2 (4ch + 4ch, TDM) -> I2S0 master + I2S1 slave -> 8ch simultaneous
-//   Boards:
-//     MA8_BOARD_STAMPS3 : M5StampS3 in M5Capsule (ESP32-S3, Arduino 2.0.x, USB FS, UAC1)
-//     MA8_BOARD_STAMPP4 : M5Stack Stamp-P4      (ESP32-P4, Arduino 3.x,  USB HS, UAC2)
+//   Board: M5Stack Stamp-P4 (ESP32-P4, Arduino 3.x / pioarduino, USB HS, UAC2)
 //   Output: microSD (WAV) / USB-Serial (binary packets) / USB Audio / debug UART
 // =====================================================================================
 
@@ -12,7 +10,7 @@
 // ES7210 single-speed range: 8000 .. 48000 Hz
 //   8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000
 #ifndef SAMPLE_RATE_HZ
-#define SAMPLE_RATE_HZ      32000
+#define SAMPLE_RATE_HZ      48000
 #endif
 
 // (SAMPLE_RATE_HZ / SAMPLE_BITS / DEFAULT_OUT_MODE can also be given with -D in platformio.ini)
@@ -22,7 +20,7 @@
 //   24 : ES7210 32bit word (24bit valid), packed to 3 bytes
 //   32 : ES7210 32bit word, stored as int32 (lower 8bit are 0)
 #ifndef SAMPLE_BITS
-#define SAMPLE_BITS         16
+#define SAMPLE_BITS         24
 #endif
 
 // Test build with only ES7210 A (I2S0 master, CH1..4). I2S1 and ES7210 B are not used.
@@ -38,14 +36,12 @@
 // ------------------------------------------------------------------ output mode
 #define OUT_MODE_SD         0           // record to microSD as WAV
 #define OUT_MODE_SERIAL     1           // stream binary packets over USB CDC
-#define OUT_MODE_USB_AUDIO  2           // USB Audio microphone (StampS3: UAC1 FS, Stamp-P4: UAC2 HS)
+#define OUT_MODE_USB_AUDIO  2           // USB Audio microphone (UAC2, USB HS)
 #define OUT_MODE_DEBUG_UART 3           // debug: all ch decimated to ~1 kHz (8ch: 500 Hz), text (CSV) on a hardware UART
 #define NUM_OUT_MODES       4
 
-//#define DEFAULT_OUT_MODE OUT_MODE_DEBUG_UART // default output mode at boot (can be changed by button / touch)
-
 #ifndef DEFAULT_OUT_MODE
-#define DEFAULT_OUT_MODE    OUT_MODE_USB_AUDIO  // mode at boot (StampS3: G0 long press USB Audio <-> SD)
+#define DEFAULT_OUT_MODE    OUT_MODE_USB_AUDIO  // mode at boot (changed by serial commands)
 #endif
 
 // ------------------------------------------------------------------ ES7210 analog
@@ -74,14 +70,6 @@
 #endif
 
 #define I2C_FREQ_HZ       100000      // 100 kHz: margin for long wires / weak pull-ups
-// StampS3 I2C driver for the ES7210s
-//   0: Arduino Wire (ESP-IDF driver): SCL/SDA glitch filter on, I2C_GLITCH_FILTER_CYC cycles
-//   1: M5.Ex_I2C (M5Unified / M5GFX): glitch filter threshold 0 = spikes on SCL/SDA are not filtered
-// (Stamp-P4 always uses Wire)
-#ifndef I2C_USE_M5_EX_I2C
-#define I2C_USE_M5_EX_I2C   0
-#endif
-#define I2C_GLITCH_FILTER_CYC 7         // ignore SCL/SDA pulses shorter than this many I2C source clocks (0..7)
 #define I2C_WRITE_TRIES     5           // each ES7210 register write is tried up to this many times
 #define I2C_RETRY_MS        1000        // ES7210 I2C init is repeated at this interval until it succeeds
 
@@ -92,33 +80,12 @@
 #define MIC_BIAS_MV         2870
 
 // =====================================================================================
-// Pin assignment (select board with -DMA8_BOARD_xxx in platformio.ini)
+// Pin assignment
 // =====================================================================================
-#if defined(MA8_BOARD_STAMPS3)
-// ---- M5StampS3 (in M5Capsule) : only the 2.54mm pitch pins are used for external signals
-//   G1, G3, G5, G7, G9, G13, G15, G40, G43, G44
-//   G13/G15 : Grove (Port A, I2C)    G43 : debug UART TX    G3, G40 : free
-//   (G3 is a strapping pin, G40 is the clock of the M5Capsule internal PDM mic, which is disabled)
-//   SD card : M5Capsule internal slot (SPI)
-#define PIN_I2S_MCLK        1
-#define PIN_I2S_BCLK        5
-#define PIN_I2S_LRCK        7
-#define PIN_I2S_DIN_A       9
-#define PIN_I2S_DIN_B       44          // U0RXD pad, input only here
-#define PIN_I2C_SDA         13
-#define PIN_I2C_SCL         15
-#define PIN_SD_CS           11
-#define PIN_SD_SCK          14
-#define PIN_SD_MOSI         12
-#define PIN_SD_MISO         39
-#define PIN_DEBUG_UART_TX   43          // U0TXD pad
-#define PIN_RGB_LED         21          // internal WS2812 (status)
-#define PIN_DEBUG_SW        0           // switch to GND: UART DBG output on/off (G0 = BOOT strap, internal pull-up)
-#define USE_M5UNIFIED       1           // button via M5Unified, LED via FastLED, ES7210 on M5.Ex_I2C
-
-#elif defined(MA8_BOARD_STAMPP4)
-// ---- M5Stack Stamp-P4 : external signals only on the 2.54mm DIP pins
-//   G0(LPG0) G1(LPG1) G8(LPG8) G10(LPG10) G12(LPG12) G17 G19 G21 G23 G26 G27 G35 G37 G38
+// ---- M5Stack Stamp-P4 : external signals on the 2.54mm DIP pins (all 15 GPIOs used)
+//   G0(LPG0) G1(LPG1) G8(LPG8) G10(LPG10) G12(LPG12) G15(LPG15) G17 G19 G21 G23 G26 G27 G35 G37 G38
+//   + G14 (LPG14, 1.27/2.00mm SMT pad): GPS TX (optional)
+//   + G16 / G18 / G20 (SMT pads): switch / WS2812 LED / GPS power switch
 //   + USB2 OTG HS D+/D- pads (USB2_HOST_DP / USB2_HOST_DM, bottom edge) for USB Audio + CDC.
 //   The on-board USB-C is USB Serial/JTAG (G24/G25): upload + boot log.
 //   Strapping / special pins carry only ESP32 outputs into high-Z ES7210 inputs:
@@ -138,11 +105,30 @@
 #define PIN_SD_D2           21
 #define PIN_SD_D3           23
 #define PIN_DEBUG_UART_TX   37          // U0TXD pad
-#define USE_M5UNIFIED       0           // no button / LED: control by serial commands only
-
-#else
-#error "Define MA8_BOARD_STAMPS3 or MA8_BOARD_STAMPP4 (see platformio.ini, p4/platformio.ini)"
+// GPS: M5Stack GPS Unit v1.1 (Grove UART, NMEA). Only GPS -> P4 is needed; P4 -> GPS (TX) is optional
+// (configuration commands). G15 = LPG15 / LP UART RX (2.54mm DIP), G14 = LPG14 / LP UART TX (SMT pad).
+#define PIN_GPS_RX          15          // P4 input  <- GPS TXD
+#define PIN_GPS_TX          14          // P4 output -> GPS RXD (-1: not connected)
+// IMU: M5Stack 6-Axis IMU Unit (MPU6886), Grove I2C on the ES7210 bus (G26 / G27), address 0x68
+#define IMU_I2C_ADDR        0x68
+// Switch (to GND, internal pull-up) and WS2812 status LED: SMT pads (all DIP pins are used)
+#define PIN_SW              16          // G16 pad
+#define PIN_LED             18          // G18 pad, WS2812 DIN (5V LED: 3.3V data works with most parts)
+// GPS power switch: enable of a load switch / P-MOSFET in the GPS (Grove) 5V line, G20 pad (-1: no switch)
+#ifndef PIN_GPS_PWR
+#define PIN_GPS_PWR         20
 #endif
+#define GPS_PWR_ON_LEVEL    HIGH        // level of PIN_GPS_PWR that powers the GPS
+// The SD card (SDMMC 4-bit, slot 1) and the Wi-Fi add-on (SDIO) share the one SDMMC host of the ESP32-P4:
+// they are not used at the same time (Wi-Fi only while not recording).
+// Stamp-AddOn C6 For P4 (ESP32-C6 Wi-Fi 6, ESP-Hosted over SDIO, 20-pin BTB connector)
+#define PIN_WIFI_SDIO_CLK   43
+#define PIN_WIFI_SDIO_CMD   44
+#define PIN_WIFI_SDIO_D0    45
+#define PIN_WIFI_SDIO_D1    46
+#define PIN_WIFI_SDIO_D2    47
+#define PIN_WIFI_SDIO_D3    48
+#define PIN_WIFI_RESET      42
 
 // ------------------------------------------------------------------ I2S / capture
 #define I2S_DMA_FRAMES      160         // frames per DMA buffer (<= 4092 / (4 * slot bytes))
@@ -151,16 +137,11 @@
 #define CAPTURE_TASK_PRIO   (configMAX_PRIORITIES - 2)
 
 // ------------------------------------------------------------------ ring buffer
-#if defined(MA8_BOARD_STAMPP4)
 #define RING_BYTES_PSRAM    (8 * 1024 * 1024)   // Stamp-P4: 32MB PSRAM
-#else
-#define RING_BYTES_PSRAM    (4 * 1024 * 1024)   // used when PSRAM is found
-#endif
-#define RING_BYTES_SRAM     (128 * 1024)        // used when PSRAM is not found (StampS3)
+#define RING_BYTES_SRAM     (128 * 1024)        // used when PSRAM is not found
 
 // ------------------------------------------------------------------ SD
-#define SD_SPI_HZ           25000000            // StampS3 (SPI)
-#define SD_MMC_KHZ          20000               // Stamp-P4 (SDMMC 4bit, GPIO matrix)
+#define SD_MMC_KHZ          20000               // SDMMC 4bit, GPIO matrix
 #define SD_DIR              "/MA8"
 #define SD_WRITE_FRAMES     2048                // frames per SD write (16bit: 32KB)
 #define FILE_SPLIT_SEC      600                 // new WAV file every N seconds (0 = never)
@@ -168,11 +149,6 @@
 
 // ------------------------------------------------------------------ USB serial (binary)
 #define SERIAL_PKT_FRAMES   128                 // frames per binary packet
-#if defined(MA8_BOARD_STAMPS3)
-#define SERIAL_USE_RAW_EP   1                   // 1: send directly on the CDC bulk IN endpoint (fast)
-#else                                           // 0: use Serial.write() (simple, slow)
-#define SERIAL_USE_RAW_EP   0                   // Stamp-P4: CDC is on USB HS, Serial.write() is enough
-#endif
 
 // ------------------------------------------------------------------ debug UART (OUT_MODE_DEBUG_UART)
 // ES7210 runs at SAMPLE_RATE_HZ (>= 8 kHz); the output is decimated by DEBUG_DECIM to ~DEBUG_RATE_HZ.
@@ -195,15 +171,59 @@
 #define OUT_MODE_DEBUG_UART_PEAK
 #define DEBUG_PEAK_MS       500
 // Output of OUT_MODE_DEBUG_UART:
-//   UART_G43 defined     : hardware UART1, TX = PIN_DEBUG_UART_TX (StampS3: G43, Stamp-P4: G37), DEBUG_UART_BAUD
+//   UART_G43 defined     : hardware UART1, TX = PIN_DEBUG_UART_TX (G37), DEBUG_UART_BAUD
 //   UART_G43 not defined : USB serial (CDC), the same port as the log messages
 //#define UART_G43
 #define DEBUG_UART_BAUD     921600
 #define PIN_DEBUG_UART_RX   -1                  // UART1 RX: not used
 
 // ------------------------------------------------------------------ UI
-#define UI_UPDATE_MS        200
-#define LONG_PRESS_MS       1000                // StampS3 button / G0: long press = SD <-> USB AUDIO mode
+#define UI_UPDATE_MS        200                 // level meter update interval
+
+// ------------------------------------------------------------------ GPS / IMU (1: used, 0: not fitted)
+#ifndef USE_GPS
+#define USE_GPS             1                   // M5Stack GPS Unit v1.1 (NMEA on PIN_GPS_RX)
+#endif
+#ifndef USE_IMU
+#define USE_IMU             1                   // M5Stack 6-Axis IMU Unit (MPU6886, I2C)
+#endif
+#define GPS_BAUD            115200              // GPS Unit v1.1 (AT6668). v1.0 (AT6558): 9600
+                                                // (the other rate is tried when no NMEA arrives)
+#define SENSOR_INTERVAL_SEC 3600                // GPS fix + time sync + IMU level: every N seconds
+#define GPS_FIX_TIMEOUT_SEC 600                 // give up a GPS fix after N seconds (cold start: minutes)
+#define GPS_RETRY_SEC       300                 // next try after a failed fix while the clock is not set
+#define GPS_SETTLE_FIXES    3                   // valid RMC sentences to wait for after the fix start
+#define IMU_SAMPLES         64                  // accelerometer samples averaged per measurement
+// Low power between the measurements:
+//   IMU: always in sleep mode (woken only for a measurement, and while the Wi-Fi page is open)
+//   GPS: off through PIN_GPS_PWR (no backup power in the switch: each measurement is a cold start, ~30 s
+//        or more in the open). Without a switch (PIN_GPS_PWR -1) the GPS runs all the time unless
+//        GPS_STANDBY_CMD is 1: then the receiver is sent the CASIC standby command "$PCAS12,<s>" after a
+//        measurement and wakes by itself GPS_WAKE_LEAD_SEC before the next one ("$PCAS10,0" hot start is
+//        sent at the start of a measurement). Needs PIN_GPS_TX wired; not confirmed on the AT6668.
+#ifndef GPS_STANDBY_CMD
+#define GPS_STANDBY_CMD     0
+#endif
+#define GPS_WAKE_LEAD_SEC   120
+// Local time of the file names and the schedule (POSIX TZ). The clock itself runs in UTC (from GPS).
+#define TIME_ZONE           "JST-9"
+
+// ------------------------------------------------------------------ switch / LED
+// Long press: Wi-Fi on (schedule setting from a phone) / off.
+// SW_DEBUG_ACTIONS defined: click = SD recording start / stop, double click = GPS + IMU now
+#define SW_DEBUG_ACTIONS
+#define SW_LONG_MS          2000
+#define SW_DOUBLE_MS        400                 // second click within this time = double click
+#define SW_DEBOUNCE_MS      25
+#define LED_BRIGHTNESS      40                  // 0..255 (FastLED)
+
+// ------------------------------------------------------------------ Wi-Fi (phone UI) / schedule
+// Access point "MA8-xxxx" (xxxx = end of the MAC address), page http://192.168.4.1/
+// The SD card is unmounted while Wi-Fi is on (one SDMMC host), so recording stops.
+#define WIFI_AP_PASS        "ma8setup"          // WPA2, 8 characters or more
+#define WIFI_IDLE_OFF_MIN   10                  // Wi-Fi off after N minutes without a page request
+#define SCHED_MAX           8                   // schedule entries (day-of-week mask, start, length)
+#define SCHED_RETRY_SEC     60                  // scheduled start failed (no SD card): try again after N s
 
 // =====================================================================================
 // Derived values (do not edit)
@@ -222,10 +242,9 @@
 #endif
 
 // MCLK / Fs. The ES7210 clock setting follows it (adc_div = MCLK_MULTIPLE / 256).
-// Stamp-P4 (IDF 5 TDM driver): with MCLK/BCLK <= 2 the driver raises the MCLK multiple by itself while
+// IDF 5 TDM driver: with MCLK/BCLK <= 2 the driver raises the MCLK multiple by itself while
 // receiving multiple slots, so 512 is set for 32bit slots to keep it in step with the ES7210 setting
-
-#if defined(MA8_BOARD_STAMPP4) && SLOT_BITS == 32
+#if SLOT_BITS == 32
 #define MCLK_MULTIPLE       512
 #else
 #define MCLK_MULTIPLE       256
@@ -234,7 +253,6 @@
 #define FRAME_BYTES         (NUM_CH * OUT_BYTES)            // bytes of one frame (all channels)
 #define BYTES_PER_SEC       (SAMPLE_RATE_HZ * FRAME_BYTES)
 
-#if defined(MA8_BOARD_STAMPP4)
 // USB Audio (UAC2, high speed): one iso packet every microframe (bInterval 1 = 125 us), as most
 // UAC2 devices that work with the Windows usbaudio2 driver do. (bInterval 3 = 500 us with 600-byte
 // packets enumerated fine, but Windows could not open the stream.) 48 kHz: 6 frames per packet.
@@ -245,18 +263,6 @@
 #define UAC_MAX_PKT_BYTES       (UAC_MAX_FRAMES_PER_PKT * FRAME_BYTES)
 static_assert(UAC_MAX_PKT_BYTES <= UAC_HS_MAX_PKT, "USB audio packet larger than 1024 bytes");
 #define USB_AUDIO_AVAILABLE     1
-#else
-// USB Audio (UAC1, full speed): the ESP32-S3 USB FIFO is only 1 KB in total.
-// About 624 bytes are left for the audio IN FIFO (CDC uses the rest).
-#define UAC_MAX_FRAMES_PER_PKT  ((SAMPLE_RATE_HZ + 999) / 1000 + 1)
-#define UAC_MAX_PKT_BYTES       (UAC_MAX_FRAMES_PER_PKT * FRAME_BYTES)
-#define UAC_FIFO_LIMIT_BYTES    624
-#if UAC_MAX_PKT_BYTES <= UAC_FIFO_LIMIT_BYTES
-#define USB_AUDIO_AVAILABLE 1
-#else
-#define USB_AUDIO_AVAILABLE 0   // e.g. 16bit: <= 38kHz, 24bit: <= 25kHz, 32bit: <= 18kHz
-#endif
-#endif
 
 static_assert(SAMPLE_RATE_HZ >= 8000 && SAMPLE_RATE_HZ <= 48000, "ES7210 single speed: 8k..48kHz");
 #define SD_WRITE_CHUNK      (SD_WRITE_FRAMES * FRAME_BYTES)
